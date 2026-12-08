@@ -62,7 +62,11 @@ CORE_SRCS = src/ast.c \
             src/systems/type.c \
             src/systems/type_diag.c \
             src/systems/type_env.c \
-            src/systems/type_check.c
+            src/systems/type_check.c \
+            src/systems/mir.c \
+            src/systems/mir_cfg.c \
+            src/systems/mir_builder.c \
+            src/systems/ownership.c
 
 # Native CLI additionally compiles cli.c, main.c, and legacy interpreter.c.
 # (Removed missing src/vss_concurrency.c; nothing in src/ or include/ references it.)

@@ -31,7 +31,11 @@ OBJS = src\ast.obj \
        src\systems\type.obj \
        src\systems\type_diag.obj \
        src\systems\type_env.obj \
-       src\systems\type_check.obj
+       src\systems\type_check.obj \
+       src\systems\mir.obj \
+       src\systems\mir_cfg.obj \
+       src\systems\mir_builder.obj \
+       src\systems\ownership.obj
 
 all: $(TARGET)
 

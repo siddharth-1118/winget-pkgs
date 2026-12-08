@@ -158,6 +158,7 @@ bool vss_sys_type_is_signed(const VSS_SysType *t);
 bool vss_sys_type_is_unsigned(const VSS_SysType *t);
 bool vss_sys_type_is_float(const VSS_SysType *t);
 bool vss_sys_type_is_numeric(const VSS_SysType *t);
+bool vss_sys_type_is_copy(const VSS_SysType *t);
 bool vss_sys_type_is_cast_valid(const VSS_SysType *from, const VSS_SysType *to);
 
 bool vss_sys_type_equals(const VSS_SysType *a, const VSS_SysType *b);

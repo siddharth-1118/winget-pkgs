@@ -17,6 +17,10 @@
 #include "version.h"
 #include "cli.h"
 #include "systems/type_check.h"
+#include "systems/mir.h"
+#include "systems/mir_cfg.h"
+#include "systems/mir_builder.h"
+#include "systems/ownership.h"
 #include "lexer.h"
 #include "parser.h"
 #include "compiler.h"
@@ -234,7 +238,16 @@ static int run_file(const char *path) {
         if (vss_sys_source_has_systems_profile(source)) {
             VSS_SysTypeChecker tc;
             vss_sys_checker_init(&tc, source);
-            if (!vss_sys_check_program(&tc, ast)) {
+            bool sys_ok = vss_sys_check_program(&tc, ast);
+            if (sys_ok) {
+                VSS_MirProgram mir_prog;
+                sys_ok = vss_mir_lower_program(&tc, ast, &mir_prog);
+                if (sys_ok) {
+                    sys_ok = vss_ownership_analyze_program(&mir_prog, &tc.diags);
+                }
+                vss_mir_program_free(&mir_prog);
+            }
+            if (!sys_ok) {
                 vss_type_diag_print_all(&tc.diags);
                 vss_sys_checker_free(&tc);
                 vss_block_free(ast);
@@ -2315,17 +2328,27 @@ int vss_run_cli(int argc, char **argv) {
 
     if (strcmp(cmd, "check-systems") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "\033[1;31mError:\033[0m Missing file argument. Usage: vss check-systems <file.vss>\n");
+            fprintf(stderr, "\033[1;31mError:\033[0m Missing file argument. Usage: vss check-systems [--dump-mir] <file.vss>\n");
             return 1;
         }
+        bool dump_mir = false;
+        const char *file_arg = argv[2];
+        if (strcmp(argv[2], "--dump-mir") == 0) {
+            if (argc < 4) {
+                fprintf(stderr, "\033[1;31mError:\033[0m Missing file argument after --dump-mir.\n");
+                return 1;
+            }
+            dump_mir = true;
+            file_arg = argv[3];
+        }
         char target[1024];
-        if (!resolve_vss_target(argv[2], target, sizeof(target))) {
-            fprintf(stderr, "\033[1;31mError:\033[0m File not found: '%s'\n", argv[2]);
+        if (!resolve_vss_target(file_arg, target, sizeof(target))) {
+            fprintf(stderr, "\033[1;31mError:\033[0m File not found: '%s'\n", file_arg);
             return 1;
         }
         char *source = read_file_text(target);
         if (!source) {
-            fprintf(stderr, "\033[1;31mError:\033[0m Could not read file '%s'.\n", target);
+            fprintf(stderr, "\033[1;31mError:\033[0m Could not read file '%s'\n", target);
             return 1;
         }
         vss_current_source = source;
@@ -2343,6 +2366,23 @@ int vss_run_cli(int argc, char **argv) {
             if (!vss_sys_check_program(&tc, ast)) {
                 vss_type_diag_print_all(&tc.diags);
                 exit_code = 1;
+            } else {
+                VSS_MirProgram mir_prog;
+                if (!vss_mir_lower_program(&tc, ast, &mir_prog)) {
+                    vss_type_diag_print_all(&tc.diags);
+                    exit_code = 1;
+                } else {
+                    if (dump_mir) {
+                        for (size_t i = 0; i < mir_prog.func_count; i++) {
+                            vss_mir_dump_function(mir_prog.functions[i]);
+                        }
+                    }
+                    if (!vss_ownership_analyze_program(&mir_prog, &tc.diags)) {
+                        vss_type_diag_print_all(&tc.diags);
+                        exit_code = 1;
+                    }
+                }
+                vss_mir_program_free(&mir_prog);
             }
             vss_sys_checker_free(&tc);
         }

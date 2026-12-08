@@ -334,6 +334,53 @@ bool vss_sys_type_is_numeric(const VSS_SysType *t) {
     return vss_sys_type_is_integer(t) || vss_sys_type_is_float(t);
 }
 
+bool vss_sys_type_is_copy(const VSS_SysType *t) {
+    if (!t) return false;
+    switch (t->kind) {
+        case VSS_SYS_TYPE_ERROR:
+        case VSS_SYS_TYPE_UNIT:
+        case VSS_SYS_TYPE_BOOL:
+        case VSS_SYS_TYPE_I8:
+        case VSS_SYS_TYPE_I16:
+        case VSS_SYS_TYPE_I32:
+        case VSS_SYS_TYPE_I64:
+        case VSS_SYS_TYPE_U8:
+        case VSS_SYS_TYPE_U16:
+        case VSS_SYS_TYPE_U32:
+        case VSS_SYS_TYPE_U64:
+        case VSS_SYS_TYPE_F32:
+        case VSS_SYS_TYPE_F64:
+        case VSS_SYS_TYPE_CHAR:
+        case VSS_SYS_TYPE_INT_LIT:
+        case VSS_SYS_TYPE_FLOAT_LIT:
+        case VSS_SYS_TYPE_FN:
+            return true;
+        case VSS_SYS_TYPE_TEXT:
+        case VSS_SYS_TYPE_SLICE:
+        case VSS_SYS_TYPE_SHAPE:
+        case VSS_SYS_TYPE_CHOICES:
+        case VSS_SYS_TYPE_GENERIC_PARAM:
+            return false;
+        case VSS_SYS_TYPE_ARRAY:
+            return vss_sys_type_is_copy(t->as.array.elem);
+        case VSS_SYS_TYPE_TUPLE:
+            for (size_t i = 0; i < t->as.tuple.count; i++) {
+                if (!vss_sys_type_is_copy(t->as.tuple.elems[i])) return false;
+            }
+            return true;
+        case VSS_SYS_TYPE_GENERIC_APP:
+            /* Option[T] / Result[T, E] are Copy iff all type args are Copy */
+            if (t->as.generic_app.base && t->as.generic_app.base->kind == VSS_SYS_TYPE_CHOICES) {
+                for (size_t i = 0; i < t->as.generic_app.arg_count; i++) {
+                    if (!vss_sys_type_is_copy(t->as.generic_app.args[i])) return false;
+                }
+                return true;
+            }
+            return false;
+    }
+    return false;
+}
+
 bool vss_sys_type_is_cast_valid(const VSS_SysType *from, const VSS_SysType *to) {
     if (!from || !to) return false;
     if (from->kind == VSS_SYS_TYPE_ERROR || to->kind == VSS_SYS_TYPE_ERROR) return true;
