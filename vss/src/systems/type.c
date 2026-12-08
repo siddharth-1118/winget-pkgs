@@ -467,6 +467,16 @@ VSS_SysType *vss_sys_type_resolve_defaults(VSS_TypeArena *arena, VSS_SysType *t)
         free(elems);
         return res;
     }
+    if (t->kind == VSS_SYS_TYPE_GENERIC_APP) {
+        size_t n = t->as.generic_app.arg_count;
+        VSS_SysType **args = (VSS_SysType **)malloc(n * sizeof(VSS_SysType *));
+        for (size_t i = 0; i < n; i++) {
+            args[i] = vss_sys_type_resolve_defaults(arena, t->as.generic_app.args[i]);
+        }
+        VSS_SysType *res = vss_sys_type_generic_app(arena, t->as.generic_app.base, args, n);
+        free(args);
+        return res;
+    }
     return t;
 }
 

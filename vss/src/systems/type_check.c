@@ -218,9 +218,6 @@ VSS_SysType *vss_sys_check_cast(VSS_SysTypeChecker *tc, VSS_SysType *from, VSS_S
 VSS_SysType *vss_sys_check_tuple(VSS_SysTypeChecker *tc, VSS_SysType **elems, size_t count, int line, int col) {
     (void)line;
     (void)col;
-    for (size_t i = 0; i < count; i++) {
-        elems[i] = vss_sys_type_resolve_defaults(&tc->arena, elems[i]);
-    }
     return vss_sys_type_tuple(&tc->arena, elems, count);
 }
 
@@ -286,9 +283,19 @@ VSS_SysType *vss_sys_check_call_types(VSS_SysTypeChecker *tc,
     return fn_type->as.fn.ret;
 }
 
-static bool number_is_exact_integer(double v) {
-    /* Heuristic on AST double literal: if it has no fractional part and fits in safe integer range */
-    return (double)(int64_t)v == v;
+static bool block_has_send(VSS_Block block) {
+    for (size_t i = 0; i < block.count; i++) {
+        VSS_Stmt *s = block.statements[i];
+        if (!s) continue;
+        if (s->kind == VSS_STMT_SEND) return true;
+        if (s->kind == VSS_STMT_WHEN) {
+            for (size_t b = 0; b < s->as.when.branch_count; b++) {
+                if (block_has_send(s->as.when.branches[b].block)) return true;
+            }
+            if (block_has_send(s->as.when.otherwise_branch)) return true;
+        }
+    }
+    return false;
 }
 
 VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
@@ -296,7 +303,7 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
 
     switch (expr->kind) {
         case VSS_EXPR_NUMBER:
-            return number_is_exact_integer(expr->as.number) ? tc->arena.t_int_lit : tc->arena.t_float_lit;
+            return expr->is_float_literal ? tc->arena.t_float_lit : tc->arena.t_int_lit;
         case VSS_EXPR_STRING:
             return tc->arena.t_text;
         case VSS_EXPR_BOOL:
@@ -423,7 +430,6 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
                 }
                 elem_t = u;
             }
-            elem_t = vss_sys_type_resolve_defaults(&tc->arena, elem_t);
             return vss_sys_type_array(&tc->arena, elem_t, expr->as.list.count);
         }
 
@@ -523,6 +529,18 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
             const char *fn_name = (expr->as.call.callee && expr->as.call.callee->kind == VSS_EXPR_NAME)
                                       ? expr->as.call.callee->as.name
                                       : NULL;
+            if (fn_name && !vss_type_env_lookup(&tc->env, fn_name)) {
+                if (strcmp(fn_name, "Some") == 0) {
+                    if (expr->as.call.count != 1) {
+                        vss_type_diag_emit(&tc->diags, "E0206", expr->line, expr->column, NULL, NULL,
+                                           "Some(...) expects 1 argument, got %zu.", expr->as.call.count);
+                        return tc->arena.t_error;
+                    }
+                    VSS_SysType *inner = vss_sys_check_expr(tc, expr->as.call.args[0]);
+                    if (inner->kind == VSS_SYS_TYPE_ERROR) return tc->arena.t_error;
+                    return vss_sys_type_option(&tc->arena, inner);
+                }
+            }
             VSS_SysType *callee_t = vss_sys_check_expr(tc, expr->as.call.callee);
             size_t argc = expr->as.call.count;
             VSS_SysType **arg_t = argc > 0 ? (VSS_SysType **)malloc(argc * sizeof(VSS_SysType *)) : NULL;
@@ -532,6 +550,27 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
             VSS_SysType *ret = vss_sys_check_call_types(tc, fn_name, callee_t, arg_t, argc, expr->line, expr->column);
             free(arg_t);
             return ret;
+        }
+
+        case VSS_EXPR_CAST: {
+            VSS_SysType *inner = vss_sys_check_expr(tc, expr->as.cast.expr);
+            VSS_SysType *target = vss_sys_resolve_type_name(tc, expr->as.cast.target_type, expr->line, expr->column);
+            return vss_sys_check_cast(tc, inner, target, expr->line, expr->column);
+        }
+
+        case VSS_EXPR_TUPLE: {
+            size_t cnt = expr->as.tuple.count;
+            VSS_SysType **elems = cnt > 0 ? (VSS_SysType **)malloc(cnt * sizeof(VSS_SysType *)) : NULL;
+            for (size_t i = 0; i < cnt; i++) {
+                elems[i] = vss_sys_check_expr(tc, expr->as.tuple.elements[i]);
+                if (elems[i]->kind == VSS_SYS_TYPE_ERROR) {
+                    free(elems);
+                    return tc->arena.t_error;
+                }
+            }
+            VSS_SysType *tup = vss_sys_check_tuple(tc, elems, cnt, expr->line, expr->column);
+            free(elems);
+            return tup;
         }
 
         default:
@@ -671,6 +710,64 @@ bool vss_sys_check_stmt(VSS_SysTypeChecker *tc, VSS_Stmt *stmt) {
                 return false;
             }
             return true;
+
+        case VSS_STMT_TASK: {
+            size_t pc = stmt->as.task.param_count;
+            VSS_SysType **ptypes = pc > 0 ? (VSS_SysType **)malloc(pc * sizeof(VSS_SysType *)) : NULL;
+            bool ok = true;
+            for (size_t i = 0; i < pc; i++) {
+                const char *pt_str = (stmt->as.task.param_types && stmt->as.task.param_types[i])
+                                         ? stmt->as.task.param_types[i]
+                                         : NULL;
+                if (!pt_str) {
+                    vss_type_diag_emit(&tc->diags, "E0205", stmt->line, stmt->column, NULL, NULL,
+                                       "Parameter '%s' of task '%s' requires an explicit type annotation.",
+                                       stmt->as.task.params[i], stmt->as.task.name);
+                    ptypes[i] = tc->arena.t_error;
+                    ok = false;
+                } else {
+                    ptypes[i] = vss_sys_resolve_type_name(tc, pt_str, stmt->line, stmt->column);
+                    if (ptypes[i]->kind == VSS_SYS_TYPE_ERROR) ok = false;
+                }
+            }
+            VSS_SysType *ret_t = stmt->as.task.return_type
+                                     ? vss_sys_resolve_type_name(tc, stmt->as.task.return_type, stmt->line, stmt->column)
+                                     : tc->arena.t_unit;
+            if (ret_t->kind == VSS_SYS_TYPE_ERROR) ok = false;
+
+            VSS_SysType *fn_t = vss_sys_type_fn(&tc->arena, ptypes, pc, ret_t);
+            if (!vss_type_env_define(&tc->env, stmt->as.task.name, VSS_SYM_FN, fn_t, false, stmt->line, stmt->column)) {
+                vss_type_diag_emit(&tc->diags, "E0103", stmt->line, stmt->column, NULL, NULL,
+                                   "Duplicate task declaration '%s'.", stmt->as.task.name);
+                ok = false;
+            }
+
+            vss_type_env_push_scope(&tc->env);
+            for (size_t i = 0; i < pc; i++) {
+                if (!vss_type_env_define(&tc->env, stmt->as.task.params[i], VSS_SYM_VAR, ptypes[i], false, stmt->line, stmt->column)) {
+                    vss_type_diag_emit(&tc->diags, "E0103", stmt->line, stmt->column, NULL, NULL,
+                                       "Duplicate parameter '%s' in task '%s'.", stmt->as.task.params[i], stmt->as.task.name);
+                    ok = false;
+                }
+            }
+            free(ptypes);
+
+            VSS_SysType *prev_ret = tc->current_return_type;
+            tc->current_return_type = ret_t;
+            if (!check_block(tc, stmt->as.task.body, false)) ok = false;
+            if (ret_t->kind != VSS_SYS_TYPE_UNIT && ret_t->kind != VSS_SYS_TYPE_ERROR &&
+                !block_has_send(stmt->as.task.body)) {
+                char rbuf[128];
+                vss_sys_type_to_string(ret_t, rbuf, sizeof(rbuf));
+                vss_type_diag_emit(&tc->diags, "E0207", stmt->line, stmt->column, rbuf, "Empty",
+                                   "Task '%s' declares return type '%s' but does not send a value.",
+                                   stmt->as.task.name, rbuf);
+                ok = false;
+            }
+            tc->current_return_type = prev_ret;
+            vss_type_env_pop_scope(&tc->env);
+            return ok;
+        }
 
         case VSS_STMT_SEND: {
             VSS_SysType *ret_t = stmt->as.send.expression

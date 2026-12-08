@@ -230,6 +230,20 @@ static int run_file(const char *path) {
             vss_current_source = NULL;
             return 1;
         }
+
+        if (vss_sys_source_has_systems_profile(source)) {
+            VSS_SysTypeChecker tc;
+            vss_sys_checker_init(&tc, source);
+            if (!vss_sys_check_program(&tc, ast)) {
+                vss_type_diag_print_all(&tc.diags);
+                vss_sys_checker_free(&tc);
+                vss_block_free(ast);
+                free(source);
+                vss_current_source = NULL;
+                return 1;
+            }
+            vss_sys_checker_free(&tc);
+        }
         
         if (!vss_semantic_analyze(ast)) {
             vss_block_free(ast);
