@@ -34,7 +34,9 @@ typedef enum {
     VSS_EXPR_LIST_COMP,
     VSS_EXPR_MAP_COMP,
     VSS_EXPR_CAST,
-    VSS_EXPR_TUPLE
+    VSS_EXPR_TUPLE,
+    VSS_EXPR_BORROW,
+    VSS_EXPR_DEREF
 } VSS_ExprKind;
 
 
@@ -126,6 +128,13 @@ struct VSS_Expr {
             VSS_Expr **elements;
             size_t count;
         } tuple;
+        struct {
+            bool is_mut;
+            VSS_Expr *target;
+        } borrow;
+        struct {
+            VSS_Expr *target;
+        } deref;
     } as;
 };
 
@@ -159,7 +168,8 @@ typedef enum {
     VSS_STMT_FIELD,
     VSS_STMT_YIELD,
     VSS_STMT_UNPACK,
-    VSS_STMT_RAISE
+    VSS_STMT_RAISE,
+    VSS_STMT_DEREF_ASSIGN
 } VSS_StmtKind;
 
 
@@ -314,6 +324,10 @@ struct VSS_Stmt {
             VSS_Expr *initializer;
             bool is_declaration;
         } unpack;
+        struct {
+            VSS_Expr *target;
+            VSS_Expr *value;
+        } deref_assign;
     } as;
 };
 
@@ -340,6 +354,8 @@ VSS_Expr *vss_expr_new_list_comp(VSS_Expr *expr, const char *var_name, VSS_Expr 
 VSS_Expr *vss_expr_new_map_comp(VSS_Expr *key_expr, VSS_Expr *value_expr, const char *var_name, VSS_Expr *collection, VSS_Expr *condition, int line, int column);
 VSS_Expr *vss_expr_new_cast(VSS_Expr *expr, const char *target_type, int line, int column);
 VSS_Expr *vss_expr_new_tuple(VSS_Expr **elements, size_t count, int line, int column);
+VSS_Expr *vss_expr_new_borrow(bool is_mut, VSS_Expr *target, int line, int column);
+VSS_Expr *vss_expr_new_deref(VSS_Expr *target, int line, int column);
 
 void vss_expr_free(VSS_Expr *expr);
 
@@ -375,6 +391,7 @@ VSS_Stmt *vss_stmt_new_shape(const char *name, VSS_Stmt **members, size_t member
 VSS_Stmt *vss_stmt_new_field(const char *name, const char *type_name, VSS_Expr *default_value, int line, int column);
 VSS_Stmt *vss_stmt_new_yield(VSS_Expr *expression, int line, int column);
 VSS_Stmt *vss_stmt_new_unpack(char **names, size_t name_count, VSS_Expr *initializer, bool is_declaration, int line, int column);
+VSS_Stmt *vss_stmt_new_deref_assign(VSS_Expr *target, VSS_Expr *value, int line, int column);
 
 void vss_stmt_free(VSS_Stmt *stmt);
 void vss_block_free(VSS_Block block);

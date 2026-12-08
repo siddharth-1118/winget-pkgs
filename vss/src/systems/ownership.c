@@ -59,7 +59,7 @@ static void check_operand(const VSS_MirFunction *fn,
     }
 
     if (op->kind == VSS_MIR_OP_COPY) {
-        if (!vss_sys_type_is_copy(loc->type)) {
+        if (op->as.place.proj_count == 0 && !vss_sys_type_is_copy(loc->type)) {
             if (emit_diags) {
                 char tbuf[128];
                 vss_sys_type_to_string(loc->type, tbuf, sizeof(tbuf));

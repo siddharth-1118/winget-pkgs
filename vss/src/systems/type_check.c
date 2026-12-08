@@ -98,6 +98,14 @@ VSS_SysType *vss_sys_resolve_type_name(VSS_SysTypeChecker *tc, const char *type_
     memcpy(trimmed, type_str, len);
     trimmed[len] = '\0';
 
+    /* 0. Reference types: view T / edit T */
+    if (strncmp(trimmed, "view ", 5) == 0 || strncmp(trimmed, "edit ", 5) == 0) {
+        bool is_mut = (trimmed[0] == 'e');
+        VSS_SysType *inner = vss_sys_resolve_type_name(tc, trimmed + 5, line, col);
+        free(trimmed);
+        return vss_sys_type_ref(&tc->arena, inner, is_mut);
+    }
+
     /* 1. Primitive lookup */
     VSS_SysType *prim = vss_sys_type_lookup_primitive(&tc->arena, trimmed);
     if (prim) {
@@ -573,6 +581,54 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
             return tup;
         }
 
+        case VSS_EXPR_BORROW: {
+            VSS_Expr *tgt = expr->as.borrow.target;
+            if (!tgt || (tgt->kind != VSS_EXPR_NAME && tgt->kind != VSS_EXPR_FIELD_ACCESS &&
+                         tgt->kind != VSS_EXPR_ITEM_ACCESS && tgt->kind != VSS_EXPR_DEREF)) {
+                vss_type_diag_emit(&tc->diags, "E0310", expr->line, expr->column, NULL, NULL,
+                                   "Cannot borrow a temporary or non-place expression.");
+                return tc->arena.t_error;
+            }
+            VSS_SysType *inner_t = vss_sys_check_expr(tc, tgt);
+            if (inner_t->kind == VSS_SYS_TYPE_ERROR) return tc->arena.t_error;
+            if (expr->as.borrow.is_mut) {
+                /* Check base mutability for `edit` borrow. */
+                VSS_Expr *base = tgt;
+                while (base && (base->kind == VSS_EXPR_FIELD_ACCESS || base->kind == VSS_EXPR_ITEM_ACCESS)) {
+                    base = (base->kind == VSS_EXPR_FIELD_ACCESS) ? base->as.field_access.map : base->as.item_access.list;
+                }
+                if (base && base->kind == VSS_EXPR_NAME) {
+                    const VSS_SysSymbol *sym = vss_type_env_lookup(&tc->env, base->as.name);
+                    if (sym && !sym->is_mutable) {
+                        vss_type_diag_emit(&tc->diags, "E0310", expr->line, expr->column, NULL, NULL,
+                                           "Cannot borrow immutable binding '%s' as 'edit'.", base->as.name);
+                        return tc->arena.t_error;
+                    }
+                } else if (base && base->kind == VSS_EXPR_DEREF) {
+                    VSS_SysType *rt = vss_sys_check_expr(tc, base->as.deref.target);
+                    if (rt->kind == VSS_SYS_TYPE_REF && !rt->as.ref.is_mut) {
+                        vss_type_diag_emit(&tc->diags, "E0310", expr->line, expr->column, NULL, NULL,
+                                           "Cannot take 'edit' borrow behind an immutable 'view' reference.");
+                        return tc->arena.t_error;
+                    }
+                }
+            }
+            return vss_sys_type_ref(&tc->arena, inner_t, expr->as.borrow.is_mut);
+        }
+
+        case VSS_EXPR_DEREF: {
+            VSS_SysType *tgt_t = vss_sys_check_expr(tc, expr->as.deref.target);
+            if (tgt_t->kind == VSS_SYS_TYPE_ERROR) return tc->arena.t_error;
+            if (tgt_t->kind != VSS_SYS_TYPE_REF) {
+                char abuf[128];
+                vss_sys_type_to_string(tgt_t, abuf, sizeof(abuf));
+                vss_type_diag_emit(&tc->diags, "E0203", expr->line, expr->column, "view/edit reference", abuf,
+                                   "Cannot dereference non-reference type '%s'.", abuf);
+                return tc->arena.t_error;
+            }
+            return tgt_t->as.ref.inner;
+        }
+
         default:
             vss_type_diag_emit(&tc->diags, "E0200", expr->line, expr->column, NULL, NULL,
                                "Expression kind not yet supported in M3 Systems prototype.");
@@ -840,6 +896,31 @@ bool vss_sys_check_stmt(VSS_SysTypeChecker *tc, VSS_Stmt *stmt) {
             }
             VSS_SysType *t = vss_sys_check_expr(tc, stmt->as.expr_stmt.expression);
             return t->kind != VSS_SYS_TYPE_ERROR;
+        }
+
+        case VSS_STMT_DEREF_ASSIGN: {
+            VSS_SysType *ref_t = vss_sys_check_expr(tc, stmt->as.deref_assign.target);
+            VSS_SysType *val_t = vss_sys_check_expr(tc, stmt->as.deref_assign.value);
+            if (ref_t->kind == VSS_SYS_TYPE_ERROR || val_t->kind == VSS_SYS_TYPE_ERROR) return false;
+            if (ref_t->kind != VSS_SYS_TYPE_REF) {
+                vss_type_diag_emit(&tc->diags, "E0203", stmt->line, stmt->column, "edit reference", NULL,
+                                   "Cannot dereference-assign to non-reference type.");
+                return false;
+            }
+            if (!ref_t->as.ref.is_mut) {
+                vss_type_diag_emit(&tc->diags, "E0312", stmt->line, stmt->column, "edit", "view",
+                                   "Cannot mutate through an immutable 'view' reference.");
+                return false;
+            }
+            if (!vss_sys_type_unify(&tc->arena, ref_t->as.ref.inner, val_t)) {
+                char ebuf[128], abuf[128];
+                vss_sys_type_to_string(ref_t->as.ref.inner, ebuf, sizeof(ebuf));
+                vss_sys_type_to_string(val_t, abuf, sizeof(abuf));
+                vss_type_diag_emit(&tc->diags, "E0201", stmt->line, stmt->column, ebuf, abuf,
+                                   "Type mismatch in deref assignment: expected '%s', got '%s'.", ebuf, abuf);
+                return false;
+            }
+            return true;
         }
 
         default:

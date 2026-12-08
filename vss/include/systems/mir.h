@@ -32,7 +32,8 @@ typedef struct {
 
 typedef enum {
     VSS_MIR_PROJ_FIELD,
-    VSS_MIR_PROJ_INDEX
+    VSS_MIR_PROJ_INDEX,
+    VSS_MIR_PROJ_DEREF
 } VSS_MirProjKind;
 
 typedef struct {
@@ -93,7 +94,8 @@ typedef enum {
     VSS_MIR_RVAL_ARRAY,
     VSS_MIR_RVAL_TUPLE,
     VSS_MIR_RVAL_STRUCT_INIT,
-    VSS_MIR_RVAL_OPTION_SOME
+    VSS_MIR_RVAL_OPTION_SOME,
+    VSS_MIR_RVAL_REF
 } VSS_MirRvalueKind;
 
 typedef struct {
@@ -125,6 +127,10 @@ typedef struct {
         struct {
             VSS_MirOperand inner;
         } option_some;
+        struct {
+            bool is_mut;
+            VSS_MirPlace place;
+        } ref;
     } as;
 } VSS_MirRvalue;
 
@@ -247,6 +253,7 @@ VSS_MirPlace vss_mir_place_local(VSS_MirLocalId local);
 VSS_MirPlace vss_mir_place_clone(const VSS_MirPlace *p);
 void vss_mir_place_add_field(VSS_MirPlace *p, const char *name, size_t index);
 void vss_mir_place_add_index(VSS_MirPlace *p, VSS_MirLocalId index_local);
+void vss_mir_place_add_deref(VSS_MirPlace *p);
 
 VSS_MirOperand vss_mir_op_copy_or_move(VSS_MirPlace place, const VSS_SysType *type);
 VSS_MirOperand vss_mir_op_const_unit(VSS_TypeArena *arena);

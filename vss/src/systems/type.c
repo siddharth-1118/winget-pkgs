@@ -307,6 +307,21 @@ VSS_SysType *vss_sys_type_result(VSS_TypeArena *arena, VSS_SysType *ok_type, VSS
     return vss_sys_type_generic_app(arena, arena->t_result_base, args, 2);
 }
 
+VSS_SysType *vss_sys_type_ref(VSS_TypeArena *arena, VSS_SysType *inner, bool is_mut) {
+    for (size_t i = 0; i < arena->type_count; i++) {
+        VSS_SysType *t = arena->all_types[i];
+        if (t->kind == VSS_SYS_TYPE_REF && t->as.ref.is_mut == is_mut &&
+            vss_sys_type_equals(t->as.ref.inner, inner)) {
+            return t;
+        }
+    }
+    VSS_SysType *t = arena_new_type(arena, VSS_SYS_TYPE_REF);
+    t->as.ref.inner = inner;
+    t->as.ref.is_mut = is_mut;
+    t->as.ref.region_id = 0;
+    return t;
+}
+
 bool vss_sys_type_is_signed(const VSS_SysType *t) {
     if (!t) return false;
     return t->kind == VSS_SYS_TYPE_I8 || t->kind == VSS_SYS_TYPE_I16 ||
@@ -377,6 +392,9 @@ bool vss_sys_type_is_copy(const VSS_SysType *t) {
                 return true;
             }
             return false;
+        case VSS_SYS_TYPE_REF:
+            /* Immutable view T is Copy; exclusive edit T is never Copy. */
+            return !t->as.ref.is_mut;
     }
     return false;
 }
@@ -435,6 +453,9 @@ bool vss_sys_type_equals(const VSS_SysType *a, const VSS_SysType *b) {
                 if (!vss_sys_type_equals(a->as.generic_app.args[i], b->as.generic_app.args[i])) return false;
             }
             return true;
+        case VSS_SYS_TYPE_REF:
+            return a->as.ref.is_mut == b->as.ref.is_mut &&
+                   vss_sys_type_equals(a->as.ref.inner, b->as.ref.inner);
         default:
             return true;
     }
@@ -462,6 +483,11 @@ VSS_SysType *vss_sys_type_unify(VSS_TypeArena *arena, VSS_SysType *expected, VSS
     if (expected->kind == VSS_SYS_TYPE_SLICE && actual->kind == VSS_SYS_TYPE_SLICE) {
         VSS_SysType *u = vss_sys_type_unify(arena, expected->as.slice.elem, actual->as.slice.elem);
         return u ? vss_sys_type_slice(arena, u) : NULL;
+    }
+    if (expected->kind == VSS_SYS_TYPE_REF && actual->kind == VSS_SYS_TYPE_REF &&
+        expected->as.ref.is_mut == actual->as.ref.is_mut) {
+        VSS_SysType *u = vss_sys_type_unify(arena, expected->as.ref.inner, actual->as.ref.inner);
+        return u ? vss_sys_type_ref(arena, u, expected->as.ref.is_mut) : NULL;
     }
     if (expected->kind == VSS_SYS_TYPE_TUPLE && actual->kind == VSS_SYS_TYPE_TUPLE &&
         expected->as.tuple.count == actual->as.tuple.count) {
@@ -642,6 +668,10 @@ static void fmt_type(const VSS_SysType *t, char **p, size_t *rem) {
                 fmt_type(t->as.generic_app.args[i], p, rem);
             }
             fmt_append(p, rem, "]");
+            break;
+        case VSS_SYS_TYPE_REF:
+            fmt_append(p, rem, t->as.ref.is_mut ? "edit " : "view ");
+            fmt_type(t->as.ref.inner, p, rem);
             break;
     }
 }

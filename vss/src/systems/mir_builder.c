@@ -133,6 +133,13 @@ static VSS_MirLocalId lookup_var(MirBuilder *mb, const char *name) {
 /* Emits reverse-declaration-order drops & StorageDead for the current scope. */
 static void emit_scope_drops(MirBuilder *mb, MirScope *s, int line, int col) {
     if (!s || curr_terminated(mb)) return;
+    /* First end lifetimes of any temporaries created in this scope. */
+    for (size_t i = mb->fn->local_count; i > 0; i--) {
+        const VSS_MirLocal *loc = &mb->fn->locals[i - 1];
+        if (loc->is_temp && !loc->is_param && loc->scope_depth == s->depth && loc->id != mb->fn->return_local) {
+            emit_storage_dead(mb, loc->id, line, col);
+        }
+    }
     for (size_t i = s->count; i > 0; i--) {
         VSS_MirLocalId id = s->vars[i - 1].local;
         emit_drop_local(mb, id, line, col);
@@ -170,6 +177,14 @@ static VSS_SysType *expr_type(MirBuilder *mb, VSS_Expr *expr) {
         }
         case VSS_EXPR_CAST:
             return vss_sys_resolve_type_name(mb->tc, expr->as.cast.target_type, expr->line, expr->column);
+        case VSS_EXPR_BORROW: {
+            VSS_SysType *inner = expr_type(mb, expr->as.borrow.target);
+            return vss_sys_type_ref(&mb->tc->arena, inner, expr->as.borrow.is_mut);
+        }
+        case VSS_EXPR_DEREF: {
+            VSS_SysType *rt = expr_type(mb, expr->as.deref.target);
+            return (rt && rt->kind == VSS_SYS_TYPE_REF) ? rt->as.ref.inner : mb->tc->arena.t_error;
+        }
         case VSS_EXPR_UNARY:
             return (expr->as.unary.op == VSS_TOKEN_NOT) ? mb->tc->arena.t_bool : expr_type(mb, expr->as.unary.operand);
         case VSS_EXPR_BINARY: {
@@ -197,6 +212,71 @@ static VSS_MirLocalId new_temp(MirBuilder *mb, VSS_SysType *t, int line, int col
 static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hint_type);
 static void lower_stmt(MirBuilder *mb, VSS_Stmt *stmt);
 static void lower_block(MirBuilder *mb, VSS_Block block, bool new_scope);
+
+static bool lower_place(MirBuilder *mb, VSS_Expr *expr, VSS_MirPlace *out_place, VSS_SysType **out_type) {
+    if (!expr) return false;
+    switch (expr->kind) {
+        case VSS_EXPR_NAME: {
+            VSS_MirLocalId id = lookup_var(mb, expr->as.name);
+            if (id == VSS_MIR_INVALID_LOCAL) {
+                vss_type_diag_emit(&mb->tc->diags, "E0400", expr->line, expr->column, NULL, NULL,
+                                   "MIR lowering: unresolved place '%s'.", expr->as.name);
+                mb->had_error = true;
+                return false;
+            }
+            *out_place = vss_mir_place_local(id);
+            if (out_type) *out_type = mb->fn->locals[id].type;
+            return true;
+        }
+        case VSS_EXPR_FIELD_ACCESS: {
+            VSS_SysType *bt = NULL;
+            if (!lower_place(mb, expr->as.field_access.map, out_place, &bt)) return false;
+            const char *fname = (expr->as.field_access.field && expr->as.field_access.field->kind == VSS_EXPR_STRING)
+                                    ? expr->as.field_access.field->as.string
+                                    : "";
+            vss_mir_place_add_field(out_place, fname, 0);
+            if (out_type) {
+                *out_type = mb->tc->arena.t_i64;
+                if (bt && bt->kind == VSS_SYS_TYPE_SHAPE) {
+                    for (size_t i = 0; i < bt->as.shape.field_count; i++) {
+                        if (strcmp(bt->as.shape.fields[i].name, fname) == 0) {
+                            *out_type = bt->as.shape.fields[i].type;
+                            break;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case VSS_EXPR_ITEM_ACCESS: {
+            VSS_SysType *bt = NULL;
+            if (!lower_place(mb, expr->as.item_access.list, out_place, &bt)) return false;
+            VSS_MirOperand idx = lower_expr(mb, expr->as.item_access.index, mb->tc->arena.t_i64);
+            VSS_MirLocalId idx_tmp = new_temp(mb, mb->tc->arena.t_i64, expr->line, expr->column);
+            VSS_MirRvalue irv;
+            memset(&irv, 0, sizeof(irv));
+            irv.kind = VSS_MIR_RVAL_USE;
+            irv.as.use = idx;
+            emit_assign_local(mb, idx_tmp, irv, expr->line, expr->column);
+            vss_mir_place_add_index(out_place, idx_tmp);
+            if (out_type) {
+                *out_type = (bt && bt->kind == VSS_SYS_TYPE_ARRAY) ? bt->as.array.elem : mb->tc->arena.t_i64;
+            }
+            return true;
+        }
+        case VSS_EXPR_DEREF: {
+            VSS_SysType *rt = NULL;
+            if (!lower_place(mb, expr->as.deref.target, out_place, &rt)) return false;
+            vss_mir_place_add_deref(out_place);
+            if (out_type) {
+                *out_type = (rt && rt->kind == VSS_SYS_TYPE_REF) ? rt->as.ref.inner : mb->tc->arena.t_error;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
 
 static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hint_type) {
     if (!expr) return vss_mir_op_const_unit(&mb->tc->arena);
@@ -436,6 +516,36 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
                 return vss_mir_op_copy_or_move(p, et);
             }
             return seq;
+        }
+
+        case VSS_EXPR_BORROW: {
+            VSS_MirPlace target_place;
+            VSS_SysType *target_t = NULL;
+            if (!lower_place(mb, expr->as.borrow.target, &target_place, &target_t)) {
+                vss_type_diag_emit(&mb->tc->diags, "E0310", expr->line, expr->column, NULL, NULL,
+                                   "Borrow target must be a valid place.");
+                mb->had_error = true;
+                return vss_mir_op_const_unit(&mb->tc->arena);
+            }
+            VSS_SysType *ref_t = vss_sys_type_ref(&mb->tc->arena, target_t, expr->as.borrow.is_mut);
+            VSS_MirLocalId tmp = new_temp(mb, ref_t, expr->line, expr->column);
+            VSS_MirRvalue rv;
+            memset(&rv, 0, sizeof(rv));
+            rv.kind = VSS_MIR_RVAL_REF;
+            rv.as.ref.is_mut = expr->as.borrow.is_mut;
+            rv.as.ref.place = target_place;
+            emit_assign_local(mb, tmp, rv, expr->line, expr->column);
+            return vss_mir_op_copy_or_move(vss_mir_place_local(tmp), ref_t);
+        }
+
+        case VSS_EXPR_DEREF: {
+            VSS_MirPlace deref_place;
+            VSS_SysType *inner_t = NULL;
+            if (!lower_place(mb, expr, &deref_place, &inner_t)) {
+                mb->had_error = true;
+                return vss_mir_op_const_unit(&mb->tc->arena);
+            }
+            return vss_mir_op_copy_or_move(deref_place, inner_t);
         }
 
         default:
@@ -725,6 +835,28 @@ static void lower_stmt(MirBuilder *mb, VSS_Stmt *stmt) {
         case VSS_STMT_EXPR:
             (void)lower_expr(mb, stmt->as.expr_stmt.expression, NULL);
             break;
+
+        case VSS_STMT_DEREF_ASSIGN: {
+            VSS_MirPlace target_place;
+            VSS_SysType *ref_t = NULL;
+            if (!lower_place(mb, stmt->as.deref_assign.target, &target_place, &ref_t)) {
+                mb->had_error = true;
+                break;
+            }
+            vss_mir_place_add_deref(&target_place);
+            VSS_SysType *inner_t = (ref_t && ref_t->kind == VSS_SYS_TYPE_REF) ? ref_t->as.ref.inner : NULL;
+            VSS_MirOperand rhs = lower_expr(mb, stmt->as.deref_assign.value, inner_t);
+            VSS_MirStmt s;
+            memset(&s, 0, sizeof(s));
+            s.kind = VSS_MIR_STMT_ASSIGN;
+            s.line = stmt->line;
+            s.col = stmt->column;
+            s.as.assign.dest = target_place;
+            s.as.assign.rvalue.kind = VSS_MIR_RVAL_USE;
+            s.as.assign.rvalue.as.use = rhs;
+            emit_stmt(mb, s);
+            break;
+        }
 
         default:
             vss_type_diag_emit(&mb->tc->diags, "E0400", stmt->line, stmt->column, NULL, NULL,

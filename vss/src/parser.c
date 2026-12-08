@@ -426,6 +426,15 @@ static char *str_append_dup(char *base, const char *suffix) {
 }
 
 static char *parse_type_annotation(VSS_Parser *parser) {
+    if (check_ident_text(parser, "view") || check_ident_text(parser, "edit")) {
+        bool is_edit = check_ident_text(parser, "edit");
+        advance(parser);
+        char *inner = parse_type_annotation(parser);
+        char *res = safe_strdup(is_edit ? "edit " : "view ");
+        res = str_append_dup(res, inner ? inner : "");
+        free(inner);
+        return res;
+    }
     if (match(parser, VSS_TOKEN_EMPTY)) {
         return safe_strdup("Empty");
     }
@@ -630,6 +639,20 @@ static VSS_Expr *parse_factor(VSS_Parser *parser) {
 }
 
 static VSS_Expr *parse_unary(VSS_Parser *parser) {
+    if (check_ident_text(parser, "view") || check_ident_text(parser, "edit")) {
+        bool is_mut = check_ident_text(parser, "edit");
+        VSS_Token op = parser->current;
+        advance(parser);
+        VSS_Expr *target = parse_unary(parser);
+        int end_id = target && target->token_end_id >= 0 ? target->token_end_id : op.id;
+        return tag_expr(vss_expr_new_borrow(is_mut, target, op.line, op.column), op.id, op.id, end_id);
+    }
+    if (match(parser, VSS_TOKEN_STAR)) {
+        VSS_Token op = parser->previous;
+        VSS_Expr *target = parse_unary(parser);
+        int end_id = target && target->token_end_id >= 0 ? target->token_end_id : op.id;
+        return tag_expr(vss_expr_new_deref(target, op.line, op.column), op.id, op.id, end_id);
+    }
     if (match(parser, VSS_TOKEN_NOT) || match(parser, VSS_TOKEN_MINUS) || match(parser, VSS_TOKEN_AWAIT)) {
         VSS_Token op = parser->previous;
         VSS_Expr *operand = parse_unary(parser);
@@ -729,6 +752,8 @@ static VSS_Expr *parse_postfix(VSS_Parser *parser) {
         } else if (can_start_unary(parser->current.type) && !is_newline_or_eof(parser) &&
                    parser->current.type != VSS_TOKEN_MINUS &&
                    !check_ident_text(parser, "as") &&
+                   !check_ident_text(parser, "view") &&
+                   !check_ident_text(parser, "edit") &&
                    !(parser->current.type == VSS_TOKEN_NOT && peek_next_token(parser).type == VSS_TOKEN_IN) &&
                    (expr->kind == VSS_EXPR_NAME || expr->kind == VSS_EXPR_FIELD_ACCESS)) {
             VSS_Expr **args = NULL;
@@ -737,6 +762,8 @@ static VSS_Expr *parse_postfix(VSS_Parser *parser) {
             int col = parser->current.column;
             while (can_start_unary(parser->current.type) && !is_newline_or_eof(parser) &&
                    !check_ident_text(parser, "as") &&
+                   !check_ident_text(parser, "view") &&
+                   !check_ident_text(parser, "edit") &&
                    !(parser->current.type == VSS_TOKEN_NOT && peek_next_token(parser).type == VSS_TOKEN_IN)) {
                 VSS_Expr *arg = parse_unary(parser);
                 args = realloc(args, sizeof(VSS_Expr*) * (count + 1));
@@ -1997,6 +2024,13 @@ static VSS_Stmt *parse_statement_inner(VSS_Parser *parser) {
             expr->as.item_access.index = NULL;
             vss_expr_free(expr);
             return vss_stmt_new_set_item(list, index, val, line, col);
+        } else if (expr->kind == VSS_EXPR_DEREF) {
+            VSS_Expr *target = expr->as.deref.target;
+            int line = expr->line;
+            int col = expr->column;
+            expr->as.deref.target = NULL;
+            vss_expr_free(expr);
+            return vss_stmt_new_deref_assign(target, val, line, col);
         } else {
             error_at(parser, &parser->previous, "Invalid assignment target.");
             vss_expr_free(expr);

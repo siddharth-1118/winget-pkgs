@@ -34,7 +34,8 @@ typedef enum {
     VSS_SYS_TYPE_SHAPE,      /* Nominal struct */
     VSS_SYS_TYPE_CHOICES,    /* Nominal tagged enum */
     VSS_SYS_TYPE_GENERIC_PARAM, /* T */
-    VSS_SYS_TYPE_GENERIC_APP    /* Base[Arg1, ...] (e.g. Option[T], Result[T, E]) */
+    VSS_SYS_TYPE_GENERIC_APP,   /* Base[Arg1, ...] (e.g. Option[T], Result[T, E]) */
+    VSS_SYS_TYPE_REF            /* view T / edit T */
 } VSS_SysTypeKind;
 
 typedef struct VSS_SysType VSS_SysType;
@@ -93,6 +94,11 @@ struct VSS_SysType {
             VSS_SysType **args;
             size_t arg_count;
         } generic_app;
+        struct {
+            VSS_SysType *inner;
+            bool is_mut;
+            uint32_t region_id;
+        } ref;
     } as;
 };
 
@@ -147,6 +153,7 @@ VSS_SysType *vss_sys_type_choices(VSS_TypeArena *arena, const char *name, const 
 void vss_sys_type_choices_set_variants(VSS_TypeArena *arena, VSS_SysType *choices, const VSS_SysVariant *variants, size_t variant_count);
 VSS_SysType *vss_sys_type_generic_param(VSS_TypeArena *arena, const char *name, uint32_t index);
 VSS_SysType *vss_sys_type_generic_app(VSS_TypeArena *arena, VSS_SysType *base, VSS_SysType **args, size_t arg_count);
+VSS_SysType *vss_sys_type_ref(VSS_TypeArena *arena, VSS_SysType *inner, bool is_mut);
 
 /* Convenience constructors for Option[T] and Result[T, E] */
 VSS_SysType *vss_sys_type_option(VSS_TypeArena *arena, VSS_SysType *inner);

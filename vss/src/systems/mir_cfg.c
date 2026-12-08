@@ -128,8 +128,10 @@ static void dump_place(const VSS_MirPlace *p) {
     for (size_t i = 0; i < p->proj_count; i++) {
         if (p->projections[i].kind == VSS_MIR_PROJ_FIELD) {
             printf(".%s", p->projections[i].as.field.name);
-        } else {
+        } else if (p->projections[i].kind == VSS_MIR_PROJ_INDEX) {
             printf("[_%u]", p->projections[i].as.index_local);
+        } else {
+            printf(".*");
         }
     }
 }
@@ -201,6 +203,9 @@ void vss_mir_dump_function(const VSS_MirFunction *fn) {
                     printf("Some(");
                     dump_operand(&rv->as.option_some.inner);
                     printf(")");
+                } else if (rv->kind == VSS_MIR_RVAL_REF) {
+                    printf("%s ", rv->as.ref.is_mut ? "edit" : "view");
+                    dump_place(&rv->as.ref.place);
                 } else {
                     printf("<aggregate>");
                 }

@@ -65,6 +65,9 @@ static void mir_rvalue_free(VSS_MirRvalue *rv) {
         case VSS_MIR_RVAL_OPTION_SOME:
             mir_operand_free(&rv->as.option_some.inner);
             break;
+        case VSS_MIR_RVAL_REF:
+            mir_place_free(&rv->as.ref.place);
+            break;
     }
 }
 
@@ -267,6 +270,14 @@ void vss_mir_place_add_index(VSS_MirPlace *p, VSS_MirLocalId index_local) {
     VSS_MirProjection *pr = &p->projections[p->proj_count++];
     pr->kind = VSS_MIR_PROJ_INDEX;
     pr->as.index_local = index_local;
+}
+
+void vss_mir_place_add_deref(VSS_MirPlace *p) {
+    VSS_MirProjection *arr = (VSS_MirProjection *)realloc(p->projections, (p->proj_count + 1) * sizeof(VSS_MirProjection));
+    if (!arr) return;
+    p->projections = arr;
+    VSS_MirProjection *pr = &p->projections[p->proj_count++];
+    pr->kind = VSS_MIR_PROJ_DEREF;
 }
 
 VSS_MirOperand vss_mir_op_copy_or_move(VSS_MirPlace place, const VSS_SysType *type) {

@@ -35,7 +35,9 @@ OBJS = src\ast.obj \
        src\systems\mir.obj \
        src\systems\mir_cfg.obj \
        src\systems\mir_builder.obj \
-       src\systems\ownership.obj
+       src\systems\ownership.obj \
+       src\systems\borrow_diag.obj \
+       src\systems\borrow.obj
 
 all: $(TARGET)
 

@@ -21,6 +21,7 @@
 #include "systems/mir_cfg.h"
 #include "systems/mir_builder.h"
 #include "systems/ownership.h"
+#include "systems/borrow.h"
 #include "lexer.h"
 #include "parser.h"
 #include "compiler.h"
@@ -244,6 +245,9 @@ static int run_file(const char *path) {
                 sys_ok = vss_mir_lower_program(&tc, ast, &mir_prog);
                 if (sys_ok) {
                     sys_ok = vss_ownership_analyze_program(&mir_prog, &tc.diags);
+                }
+                if (sys_ok) {
+                    sys_ok = vss_borrow_check_program(&mir_prog, &tc.diags);
                 }
                 vss_mir_program_free(&mir_prog);
             }
@@ -2378,6 +2382,9 @@ int vss_run_cli(int argc, char **argv) {
                         }
                     }
                     if (!vss_ownership_analyze_program(&mir_prog, &tc.diags)) {
+                        vss_type_diag_print_all(&tc.diags);
+                        exit_code = 1;
+                    } else if (!vss_borrow_check_program(&mir_prog, &tc.diags)) {
                         vss_type_diag_print_all(&tc.diags);
                         exit_code = 1;
                     }

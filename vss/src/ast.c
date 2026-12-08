@@ -488,6 +488,12 @@ void vss_expr_free(VSS_Expr *expr) {
             }
             free(expr->as.tuple.elements);
             break;
+        case VSS_EXPR_BORROW:
+            vss_expr_free(expr->as.borrow.target);
+            break;
+        case VSS_EXPR_DEREF:
+            vss_expr_free(expr->as.deref.target);
+            break;
     }
     free(expr);
 }
@@ -519,6 +525,33 @@ VSS_Expr *vss_expr_new_tuple(VSS_Expr **elements, size_t count, int line, int co
             vss_expr_free(elements[i]);
         }
         free(elements);
+    }
+    return e;
+}
+
+VSS_Expr *vss_expr_new_borrow(bool is_mut, VSS_Expr *target, int line, int column) {
+    VSS_Expr *e = alloc_expr();
+    if (e) {
+        e->kind = VSS_EXPR_BORROW;
+        e->line = line;
+        e->column = column;
+        e->as.borrow.is_mut = is_mut;
+        e->as.borrow.target = target;
+    } else {
+        vss_expr_free(target);
+    }
+    return e;
+}
+
+VSS_Expr *vss_expr_new_deref(VSS_Expr *target, int line, int column) {
+    VSS_Expr *e = alloc_expr();
+    if (e) {
+        e->kind = VSS_EXPR_DEREF;
+        e->line = line;
+        e->column = column;
+        e->as.deref.target = target;
+    } else {
+        vss_expr_free(target);
     }
     return e;
 }
@@ -992,6 +1025,10 @@ void vss_stmt_free(VSS_Stmt *stmt) {
             free(stmt->as.unpack.names);
             vss_expr_free(stmt->as.unpack.initializer);
             break;
+        case VSS_STMT_DEREF_ASSIGN:
+            vss_expr_free(stmt->as.deref_assign.target);
+            vss_expr_free(stmt->as.deref_assign.value);
+            break;
     }
     free(stmt);
 }
@@ -1085,6 +1122,21 @@ VSS_Stmt *vss_stmt_new_unpack(char **names, size_t name_count, VSS_Expr *initial
         stmt->as.unpack.name_count = name_count;
         stmt->as.unpack.initializer = initializer;
         stmt->as.unpack.is_declaration = is_declaration;
+    }
+    return stmt;
+}
+
+VSS_Stmt *vss_stmt_new_deref_assign(VSS_Expr *target, VSS_Expr *value, int line, int column) {
+    VSS_Stmt *stmt = alloc_stmt();
+    if (stmt) {
+        stmt->kind = VSS_STMT_DEREF_ASSIGN;
+        stmt->line = line;
+        stmt->column = column;
+        stmt->as.deref_assign.target = target;
+        stmt->as.deref_assign.value = value;
+    } else {
+        vss_expr_free(target);
+        vss_expr_free(value);
     }
     return stmt;
 }
