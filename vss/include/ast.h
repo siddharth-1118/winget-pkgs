@@ -240,6 +240,11 @@ struct VSS_Stmt {
             char **params;
             char **param_types;
             char *return_type;
+            char **lifetime_params;
+            size_t lifetime_param_count;
+            char **where_lhs;
+            char **where_rhs;
+            size_t where_count;
             VSS_Expr **defaults;
             size_t param_count;
             size_t min_param_count;
@@ -304,6 +309,8 @@ struct VSS_Stmt {
         } choices_decl;
         struct {
             char *name;
+            char **lifetime_params;
+            size_t lifetime_param_count;
             struct VSS_Stmt **members;
             size_t member_count;
         } shape_decl;

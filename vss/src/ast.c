@@ -699,6 +699,11 @@ VSS_Stmt *vss_stmt_new_task(const char *name, char **params, VSS_Expr **defaults
         stmt->as.task.params = params;
         stmt->as.task.param_types = NULL;
         stmt->as.task.return_type = NULL;
+        stmt->as.task.lifetime_params = NULL;
+        stmt->as.task.lifetime_param_count = 0;
+        stmt->as.task.where_lhs = NULL;
+        stmt->as.task.where_rhs = NULL;
+        stmt->as.task.where_count = 0;
         stmt->as.task.defaults = defaults;
         stmt->as.task.param_count = param_count;
         stmt->as.task.min_param_count = min_param_count;
@@ -919,6 +924,24 @@ void vss_stmt_free(VSS_Stmt *stmt) {
             free(stmt->as.task.params);
             if (stmt->as.task.param_types) free(stmt->as.task.param_types);
             if (stmt->as.task.return_type) free(stmt->as.task.return_type);
+            if (stmt->as.task.lifetime_params) {
+                for (size_t i = 0; i < stmt->as.task.lifetime_param_count; i++) {
+                    free(stmt->as.task.lifetime_params[i]);
+                }
+                free(stmt->as.task.lifetime_params);
+            }
+            if (stmt->as.task.where_lhs) {
+                for (size_t i = 0; i < stmt->as.task.where_count; i++) {
+                    free(stmt->as.task.where_lhs[i]);
+                }
+                free(stmt->as.task.where_lhs);
+            }
+            if (stmt->as.task.where_rhs) {
+                for (size_t i = 0; i < stmt->as.task.where_count; i++) {
+                    free(stmt->as.task.where_rhs[i]);
+                }
+                free(stmt->as.task.where_rhs);
+            }
             if (stmt->as.task.defaults) free(stmt->as.task.defaults);
             vss_block_free(stmt->as.task.body);
             break;
@@ -1003,6 +1026,12 @@ void vss_stmt_free(VSS_Stmt *stmt) {
             break;
         case VSS_STMT_SHAPE:
             free(stmt->as.shape_decl.name);
+            if (stmt->as.shape_decl.lifetime_params) {
+                for (size_t i = 0; i < stmt->as.shape_decl.lifetime_param_count; i++) {
+                    free(stmt->as.shape_decl.lifetime_params[i]);
+                }
+                free(stmt->as.shape_decl.lifetime_params);
+            }
             if (stmt->as.shape_decl.members) {
                 for (size_t i = 0; i < stmt->as.shape_decl.member_count; i++) {
                     vss_stmt_free(stmt->as.shape_decl.members[i]);
@@ -1082,6 +1111,8 @@ VSS_Stmt *vss_stmt_new_shape(const char *name, VSS_Stmt **members, size_t member
         stmt->line = line;
         stmt->column = column;
         stmt->as.shape_decl.name = safe_strdup(name);
+        stmt->as.shape_decl.lifetime_params = NULL;
+        stmt->as.shape_decl.lifetime_param_count = 0;
         stmt->as.shape_decl.members = members;
         stmt->as.shape_decl.member_count = member_count;
     }

@@ -184,6 +184,7 @@ typedef struct {
         } switch_bool;
         struct {
             char *callee;
+            VSS_SysType *callee_type;
             VSS_MirOperand *args;
             size_t arg_count;
             VSS_MirPlace dest;
@@ -218,6 +219,9 @@ typedef struct {
     size_t block_capacity;
     VSS_MirBlockId entry_bb;
     VSS_MirLocalId return_local;
+    uint32_t *outlives_lhs;
+    uint32_t *outlives_rhs;
+    size_t outlives_count;
     int line;
     int col;
 } VSS_MirFunction;

@@ -102,7 +102,7 @@ $(WASM_TARGET): $(CORE_SRCS)
 	$(CC) $(ALL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 clean:
-	-$(RM) src/*.o src/*.obj $(TARGET) 2>/dev/null || true
+	-$(RM) src/*.o src/*.obj src/systems/*.o src/systems/*.obj $(TARGET) 2>/dev/null || true
 
 clean-wasm:
 	-$(RM) $(WASM_OUT_DIR)/vss_explorer.js $(WASM_OUT_DIR)/vss_explorer.wasm 2>/dev/null || true

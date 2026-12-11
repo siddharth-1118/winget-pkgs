@@ -178,14 +178,32 @@ VSS_SysType *vss_sys_type_tuple(VSS_TypeArena *arena, VSS_SysType **elems, size_
     return t;
 }
 
+static bool types_exact_with_regions(const VSS_SysType *a, const VSS_SysType *b) {
+    if (a == b) return true;
+    if (!a || !b || a->kind != b->kind) return false;
+    if (a->kind == VSS_SYS_TYPE_REF) {
+        return a->as.ref.is_mut == b->as.ref.is_mut &&
+               a->as.ref.region_id == b->as.ref.region_id &&
+               types_exact_with_regions(a->as.ref.inner, b->as.ref.inner);
+    }
+    if (a->kind == VSS_SYS_TYPE_LIFETIME) {
+        return a->as.lifetime.region_id == b->as.lifetime.region_id;
+    }
+    return vss_sys_type_equals(a, b);
+}
+
 VSS_SysType *vss_sys_type_fn(VSS_TypeArena *arena, VSS_SysType **params, size_t param_count, VSS_SysType *ret) {
     if (!ret) ret = arena->t_unit;
     for (size_t i = 0; i < arena->type_count; i++) {
         VSS_SysType *t = arena->all_types[i];
-        if (t->kind == VSS_SYS_TYPE_FN && t->as.fn.param_count == param_count && vss_sys_type_equals(t->as.fn.ret, ret)) {
+        if (t->kind == VSS_SYS_TYPE_FN &&
+            t->as.fn.lifetime_param_count == 0 &&
+            t->as.fn.outlives_count == 0 &&
+            t->as.fn.param_count == param_count &&
+            types_exact_with_regions(t->as.fn.ret, ret)) {
             bool match = true;
             for (size_t j = 0; j < param_count; j++) {
-                if (!vss_sys_type_equals(t->as.fn.params[j], params[j])) {
+                if (!types_exact_with_regions(t->as.fn.params[j], params[j])) {
                     match = false;
                     break;
                 }
@@ -307,19 +325,198 @@ VSS_SysType *vss_sys_type_result(VSS_TypeArena *arena, VSS_SysType *ok_type, VSS
     return vss_sys_type_generic_app(arena, arena->t_result_base, args, 2);
 }
 
-VSS_SysType *vss_sys_type_ref(VSS_TypeArena *arena, VSS_SysType *inner, bool is_mut) {
+VSS_SysType *vss_sys_type_ref_with_region(VSS_TypeArena *arena,
+                                          VSS_SysType *inner,
+                                          bool is_mut,
+                                          uint32_t region_id,
+                                          const char *region_name) {
     for (size_t i = 0; i < arena->type_count; i++) {
         VSS_SysType *t = arena->all_types[i];
-        if (t->kind == VSS_SYS_TYPE_REF && t->as.ref.is_mut == is_mut &&
-            vss_sys_type_equals(t->as.ref.inner, inner)) {
+        if (t->kind == VSS_SYS_TYPE_REF &&
+            t->as.ref.is_mut == is_mut &&
+            t->as.ref.region_id == region_id &&
+            types_exact_with_regions(t->as.ref.inner, inner)) {
+            if (!t->as.ref.region_name && region_name) {
+                t->as.ref.region_name = arena_strdup(arena, region_name);
+            }
             return t;
         }
     }
     VSS_SysType *t = arena_new_type(arena, VSS_SYS_TYPE_REF);
     t->as.ref.inner = inner;
     t->as.ref.is_mut = is_mut;
-    t->as.ref.region_id = 0;
+    t->as.ref.region_id = region_id;
+    t->as.ref.region_name = region_name ? arena_strdup(arena, region_name) : NULL;
     return t;
+}
+
+VSS_SysType *vss_sys_type_ref(VSS_TypeArena *arena, VSS_SysType *inner, bool is_mut) {
+    return vss_sys_type_ref_with_region(arena, inner, is_mut, VSS_REGION_ANONYMOUS, NULL);
+}
+
+VSS_SysType *vss_sys_type_lifetime(VSS_TypeArena *arena, const char *name, uint32_t region_id) {
+    for (size_t i = 0; i < arena->type_count; i++) {
+        VSS_SysType *t = arena->all_types[i];
+        if (t->kind == VSS_SYS_TYPE_LIFETIME && t->as.lifetime.region_id == region_id &&
+            ((!t->as.lifetime.name && !name) ||
+             (t->as.lifetime.name && name && strcmp(t->as.lifetime.name, name) == 0))) {
+            return t;
+        }
+    }
+    VSS_SysType *t = arena_new_type(arena, VSS_SYS_TYPE_LIFETIME);
+    t->as.lifetime.name = arena_strdup(arena, name ? name : "'_");
+    t->as.lifetime.region_id = region_id;
+    return t;
+}
+
+void vss_sys_type_fn_set_lifetimes(VSS_TypeArena *arena,
+                                   VSS_SysType *fn_type,
+                                   const char **lt_names,
+                                   const uint32_t *lt_ids,
+                                   size_t lt_count,
+                                   const uint32_t *outlives_lhs,
+                                   const uint32_t *outlives_rhs,
+                                   size_t outlives_count) {
+    if (!arena || !fn_type || fn_type->kind != VSS_SYS_TYPE_FN) return;
+    fn_type->as.fn.lifetime_param_count = lt_count;
+    if (lt_count > 0 && lt_names && lt_ids) {
+        fn_type->as.fn.lifetime_params = (char **)arena_alloc(arena, lt_count * sizeof(char *), sizeof(void *));
+        fn_type->as.fn.lifetime_ids = (uint32_t *)arena_alloc(arena, lt_count * sizeof(uint32_t), sizeof(uint32_t));
+        for (size_t i = 0; i < lt_count; i++) {
+            fn_type->as.fn.lifetime_params[i] = arena_strdup(arena, lt_names[i]);
+            fn_type->as.fn.lifetime_ids[i] = lt_ids[i];
+        }
+    }
+    fn_type->as.fn.outlives_count = outlives_count;
+    if (outlives_count > 0 && outlives_lhs && outlives_rhs) {
+        fn_type->as.fn.outlives_lhs = (uint32_t *)arena_alloc(arena, outlives_count * sizeof(uint32_t), sizeof(uint32_t));
+        fn_type->as.fn.outlives_rhs = (uint32_t *)arena_alloc(arena, outlives_count * sizeof(uint32_t), sizeof(uint32_t));
+        memcpy(fn_type->as.fn.outlives_lhs, outlives_lhs, outlives_count * sizeof(uint32_t));
+        memcpy(fn_type->as.fn.outlives_rhs, outlives_rhs, outlives_count * sizeof(uint32_t));
+    }
+}
+
+void vss_sys_type_shape_set_has_drop(VSS_SysType *shape, bool has_drop) {
+    if (shape && shape->kind == VSS_SYS_TYPE_SHAPE) {
+        shape->as.shape.has_drop = has_drop;
+    }
+}
+
+static VSS_SysType *substitute_shape_region(VSS_TypeArena *arena,
+                                            VSS_SysType *field_t,
+                                            const VSS_SysType *shape,
+                                            const VSS_SysType *app) {
+    if (!field_t || !shape || shape->kind != VSS_SYS_TYPE_SHAPE || !app || app->kind != VSS_SYS_TYPE_GENERIC_APP) {
+        return field_t;
+    }
+    if (field_t->kind == VSS_SYS_TYPE_REF && field_t->as.ref.region_name) {
+        for (size_t i = 0; i < shape->as.shape.generic_param_count && i < app->as.generic_app.arg_count; i++) {
+            if (strcmp(shape->as.shape.generic_params[i], field_t->as.ref.region_name) == 0 &&
+                app->as.generic_app.args[i]->kind == VSS_SYS_TYPE_LIFETIME) {
+                const VSS_SysType *lt = app->as.generic_app.args[i];
+                return vss_sys_type_ref_with_region(arena, field_t->as.ref.inner, field_t->as.ref.is_mut,
+                                                    lt->as.lifetime.region_id, lt->as.lifetime.name);
+            }
+        }
+    }
+    return field_t;
+}
+
+VSS_SysType *vss_sys_type_shape_field(VSS_TypeArena *arena, const VSS_SysType *shape_or_app, const char *field_name) {
+    if (!shape_or_app || !field_name) return NULL;
+    const VSS_SysType *shp = shape_or_app;
+    const VSS_SysType *app = NULL;
+    if (shape_or_app->kind == VSS_SYS_TYPE_GENERIC_APP &&
+        shape_or_app->as.generic_app.base &&
+        shape_or_app->as.generic_app.base->kind == VSS_SYS_TYPE_SHAPE) {
+        app = shape_or_app;
+        shp = shape_or_app->as.generic_app.base;
+    }
+    if (shp->kind != VSS_SYS_TYPE_SHAPE) return NULL;
+    for (size_t i = 0; i < shp->as.shape.field_count; i++) {
+        if (strcmp(shp->as.shape.fields[i].name, field_name) == 0) {
+            return app ? substitute_shape_region(arena, shp->as.shape.fields[i].type, shp, app)
+                       : shp->as.shape.fields[i].type;
+        }
+    }
+    return NULL;
+}
+
+bool vss_sys_type_contains_ref(const VSS_SysType *t) {
+    if (!t) return false;
+    switch (t->kind) {
+        case VSS_SYS_TYPE_REF:
+            return true;
+        case VSS_SYS_TYPE_ARRAY:
+            return vss_sys_type_contains_ref(t->as.array.elem);
+        case VSS_SYS_TYPE_SLICE:
+            return true;
+        case VSS_SYS_TYPE_TUPLE:
+            for (size_t i = 0; i < t->as.tuple.count; i++) {
+                if (vss_sys_type_contains_ref(t->as.tuple.elems[i])) return true;
+            }
+            return false;
+        case VSS_SYS_TYPE_SHAPE:
+            for (size_t i = 0; i < t->as.shape.field_count; i++) {
+                if (vss_sys_type_contains_ref(t->as.shape.fields[i].type)) return true;
+            }
+            return false;
+        case VSS_SYS_TYPE_GENERIC_APP:
+            if (t->as.generic_app.base && vss_sys_type_contains_ref(t->as.generic_app.base)) return true;
+            for (size_t i = 0; i < t->as.generic_app.arg_count; i++) {
+                if (vss_sys_type_contains_ref(t->as.generic_app.args[i])) return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+bool vss_sys_type_requires_dropck(const VSS_SysType *t) {
+    if (!t) return false;
+    switch (t->kind) {
+        case VSS_SYS_TYPE_SHAPE:
+            if (t->as.shape.has_drop && vss_sys_type_contains_ref(t)) return true;
+            for (size_t i = 0; i < t->as.shape.field_count; i++) {
+                if (vss_sys_type_requires_dropck(t->as.shape.fields[i].type)) return true;
+            }
+            return false;
+        case VSS_SYS_TYPE_GENERIC_APP:
+            if (t->as.generic_app.base && vss_sys_type_requires_dropck(t->as.generic_app.base)) return true;
+            for (size_t i = 0; i < t->as.generic_app.arg_count; i++) {
+                if (vss_sys_type_requires_dropck(t->as.generic_app.args[i])) return true;
+            }
+            return false;
+        case VSS_SYS_TYPE_ARRAY:
+            return vss_sys_type_requires_dropck(t->as.array.elem);
+        case VSS_SYS_TYPE_TUPLE:
+            for (size_t i = 0; i < t->as.tuple.count; i++) {
+                if (vss_sys_type_requires_dropck(t->as.tuple.elems[i])) return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+uint32_t vss_sys_type_primary_region(const VSS_SysType *t) {
+    if (!t) return VSS_REGION_ANONYMOUS;
+    if (t->kind == VSS_SYS_TYPE_REF) return t->as.ref.region_id;
+    if (t->kind == VSS_SYS_TYPE_LIFETIME) return t->as.lifetime.region_id;
+    if (t->kind == VSS_SYS_TYPE_GENERIC_APP) {
+        for (size_t i = 0; i < t->as.generic_app.arg_count; i++) {
+            uint32_t r = vss_sys_type_primary_region(t->as.generic_app.args[i]);
+            if (r != VSS_REGION_ANONYMOUS) return r;
+        }
+        return vss_sys_type_primary_region(t->as.generic_app.base);
+    }
+    if (t->kind == VSS_SYS_TYPE_SHAPE) {
+        for (size_t i = 0; i < t->as.shape.field_count; i++) {
+            uint32_t r = vss_sys_type_primary_region(t->as.shape.fields[i].type);
+            if (r != VSS_REGION_ANONYMOUS) return r;
+        }
+    }
+    return VSS_REGION_ANONYMOUS;
 }
 
 bool vss_sys_type_is_signed(const VSS_SysType *t) {
@@ -393,8 +590,9 @@ bool vss_sys_type_is_copy(const VSS_SysType *t) {
             }
             return false;
         case VSS_SYS_TYPE_REF:
-            /* Immutable view T is Copy; exclusive edit T is never Copy. */
             return !t->as.ref.is_mut;
+        case VSS_SYS_TYPE_LIFETIME:
+            return true;
     }
     return false;
 }
@@ -456,6 +654,8 @@ bool vss_sys_type_equals(const VSS_SysType *a, const VSS_SysType *b) {
         case VSS_SYS_TYPE_REF:
             return a->as.ref.is_mut == b->as.ref.is_mut &&
                    vss_sys_type_equals(a->as.ref.inner, b->as.ref.inner);
+        case VSS_SYS_TYPE_LIFETIME:
+            return true;
         default:
             return true;
     }
@@ -487,7 +687,19 @@ VSS_SysType *vss_sys_type_unify(VSS_TypeArena *arena, VSS_SysType *expected, VSS
     if (expected->kind == VSS_SYS_TYPE_REF && actual->kind == VSS_SYS_TYPE_REF &&
         expected->as.ref.is_mut == actual->as.ref.is_mut) {
         VSS_SysType *u = vss_sys_type_unify(arena, expected->as.ref.inner, actual->as.ref.inner);
-        return u ? vss_sys_type_ref(arena, u, expected->as.ref.is_mut) : NULL;
+        if (!u) return NULL;
+        uint32_t rid = expected->as.ref.region_id ? expected->as.ref.region_id : actual->as.ref.region_id;
+        const char *rname = expected->as.ref.region_name ? expected->as.ref.region_name : actual->as.ref.region_name;
+        return vss_sys_type_ref_with_region(arena, u, expected->as.ref.is_mut, rid, rname);
+    }
+    /* Allow lifetime-parameterized shape literal (VSS_SYS_TYPE_SHAPE) to unify with Holder['a] (GENERIC_APP). */
+    if (expected->kind == VSS_SYS_TYPE_GENERIC_APP && actual->kind == VSS_SYS_TYPE_SHAPE &&
+        vss_sys_type_equals(expected->as.generic_app.base, actual)) {
+        return expected;
+    }
+    if (actual->kind == VSS_SYS_TYPE_GENERIC_APP && expected->kind == VSS_SYS_TYPE_SHAPE &&
+        vss_sys_type_equals(actual->as.generic_app.base, expected)) {
+        return actual;
     }
     if (expected->kind == VSS_SYS_TYPE_TUPLE && actual->kind == VSS_SYS_TYPE_TUPLE &&
         expected->as.tuple.count == actual->as.tuple.count) {
@@ -583,6 +795,13 @@ VSS_SysType *vss_sys_type_substitute(VSS_TypeArena *arena, VSS_SysType *t, VSS_S
             free(new_args);
             return res;
         }
+        case VSS_SYS_TYPE_REF:
+            return vss_sys_type_ref_with_region(
+                arena,
+                vss_sys_type_substitute(arena, t->as.ref.inner, args, arg_count),
+                t->as.ref.is_mut,
+                t->as.ref.region_id,
+                t->as.ref.region_name);
         default:
             return t;
     }
@@ -671,7 +890,14 @@ static void fmt_type(const VSS_SysType *t, char **p, size_t *rem) {
             break;
         case VSS_SYS_TYPE_REF:
             fmt_append(p, rem, t->as.ref.is_mut ? "edit " : "view ");
+            if (t->as.ref.region_name) {
+                fmt_append(p, rem, t->as.ref.region_name);
+                fmt_append(p, rem, " ");
+            }
             fmt_type(t->as.ref.inner, p, rem);
+            break;
+        case VSS_SYS_TYPE_LIFETIME:
+            fmt_append(p, rem, t->as.lifetime.name ? t->as.lifetime.name : "'_");
             break;
     }
 }

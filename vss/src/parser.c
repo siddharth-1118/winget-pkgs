@@ -429,8 +429,17 @@ static char *parse_type_annotation(VSS_Parser *parser) {
     if (check_ident_text(parser, "view") || check_ident_text(parser, "edit")) {
         bool is_edit = check_ident_text(parser, "edit");
         advance(parser);
+        char *lt = NULL;
+        if (match(parser, VSS_TOKEN_LIFETIME)) {
+            lt = parse_string_value(parser->previous.start, parser->previous.length);
+        }
         char *inner = parse_type_annotation(parser);
         char *res = safe_strdup(is_edit ? "edit " : "view ");
+        if (lt) {
+            res = str_append_dup(res, lt);
+            res = str_append_dup(res, " ");
+            free(lt);
+        }
         res = str_append_dup(res, inner ? inner : "");
         free(inner);
         return res;
@@ -476,12 +485,16 @@ static char *parse_type_annotation(VSS_Parser *parser) {
     char *base = parse_string_value(parser->previous.start, parser->previous.length);
     if (match(parser, VSS_TOKEN_LEFT_BRACKET)) {
         base = str_append_dup(base, "[");
-        char *arg0 = parse_type_annotation(parser);
+        char *arg0 = match(parser, VSS_TOKEN_LIFETIME)
+                         ? parse_string_value(parser->previous.start, parser->previous.length)
+                         : parse_type_annotation(parser);
         base = str_append_dup(base, arg0 ? arg0 : "");
         free(arg0);
         while (match(parser, VSS_TOKEN_COMMA)) {
             base = str_append_dup(base, ", ");
-            char *argn = parse_type_annotation(parser);
+            char *argn = match(parser, VSS_TOKEN_LIFETIME)
+                             ? parse_string_value(parser->previous.start, parser->previous.length)
+                             : parse_type_annotation(parser);
             base = str_append_dup(base, argn ? argn : "");
             free(argn);
         }
@@ -1606,9 +1619,28 @@ static VSS_Stmt *parse_statement_inner(VSS_Parser *parser) {
         consume(parser, VSS_TOKEN_IDENTIFIER, "Expected task name.");
         char *name = parse_string_value(parser->previous.start, parser->previous.length);
         
+        char **lifetime_params = NULL;
+        size_t lifetime_param_count = 0;
+        if (match(parser, VSS_TOKEN_LEFT_BRACKET)) {
+            consume(parser, VSS_TOKEN_LIFETIME, "Expected lifetime parameter (e.g. 'a) in task signature.");
+            char *lt = parse_string_value(parser->previous.start, parser->previous.length);
+            lifetime_params = realloc(lifetime_params, sizeof(char*) * (lifetime_param_count + 1));
+            lifetime_params[lifetime_param_count++] = lt;
+            while (match(parser, VSS_TOKEN_COMMA)) {
+                consume(parser, VSS_TOKEN_LIFETIME, "Expected lifetime parameter (e.g. 'a).");
+                lt = parse_string_value(parser->previous.start, parser->previous.length);
+                lifetime_params = realloc(lifetime_params, sizeof(char*) * (lifetime_param_count + 1));
+                lifetime_params[lifetime_param_count++] = lt;
+            }
+            consume(parser, VSS_TOKEN_RIGHT_BRACKET, "Expected ']' after task lifetime parameters.");
+        }
+
         char **params = NULL;
         char **param_types = NULL;
         char *return_type = NULL;
+        char **where_lhs = NULL;
+        char **where_rhs = NULL;
+        size_t where_count = 0;
         VSS_Expr **defaults = NULL;
         size_t count = 0;
         size_t min_param_count = 0;
@@ -1616,14 +1648,16 @@ static VSS_Stmt *parse_statement_inner(VSS_Parser *parser) {
 
         if (match(parser, VSS_TOKEN_NEEDS) || match(parser, VSS_TOKEN_LEFT_PAREN)) {
             bool paren_params = (parser->previous.type == VSS_TOKEN_LEFT_PAREN);
-            while (check(parser, VSS_TOKEN_IDENTIFIER) || check(parser, VSS_TOKEN_GATHER)) {
+            while (check(parser, VSS_TOKEN_IDENTIFIER) || check(parser, VSS_TOKEN_GATHER) || check(parser, VSS_TOKEN_MINE)) {
                 bool is_gather = false;
                 if (match(parser, VSS_TOKEN_GATHER)) {
                     is_gather = true;
                     has_gather = true;
                 }
 
-                consume(parser, VSS_TOKEN_IDENTIFIER, "Expected parameter name.");
+                if (!match(parser, VSS_TOKEN_MINE)) {
+                    consume(parser, VSS_TOKEN_IDENTIFIER, "Expected parameter name.");
+                }
                 char *p = parse_string_value(parser->previous.start, parser->previous.length);
                 params = realloc(params, sizeof(char*) * (count + 1));
                 param_types = realloc(param_types, sizeof(char*) * (count + 1));
@@ -1660,12 +1694,34 @@ static VSS_Stmt *parse_statement_inner(VSS_Parser *parser) {
             advance(parser);
             return_type = parse_type_annotation(parser);
         }
+
+        if (check_ident_text(parser, "where")) {
+            advance(parser);
+            for (;;) {
+                consume(parser, VSS_TOKEN_LIFETIME, "Expected lifetime parameter in 'where' clause.");
+                char *lhs = parse_string_value(parser->previous.start, parser->previous.length);
+                consume(parser, VSS_TOKEN_COLON, "Expected ':' in outlives constraint (e.g. 'b: 'a).");
+                consume(parser, VSS_TOKEN_LIFETIME, "Expected target lifetime after ':'.");
+                char *rhs = parse_string_value(parser->previous.start, parser->previous.length);
+                where_lhs = realloc(where_lhs, sizeof(char*) * (where_count + 1));
+                where_rhs = realloc(where_rhs, sizeof(char*) * (where_count + 1));
+                where_lhs[where_count] = lhs;
+                where_rhs[where_count] = rhs;
+                where_count++;
+                if (!match(parser, VSS_TOKEN_COMMA)) break;
+            }
+        }
         
         VSS_Block body = parse_block(parser);
         consume(parser, VSS_TOKEN_FINISH, "Expected 'finish' to end task definition.");
         VSS_Stmt *stmt = vss_stmt_new_task(name, params, defaults, count, min_param_count, has_gather, body, op.line, op.column);
         stmt->as.task.param_types = param_types;
         stmt->as.task.return_type = return_type;
+        stmt->as.task.lifetime_params = lifetime_params;
+        stmt->as.task.lifetime_param_count = lifetime_param_count;
+        stmt->as.task.where_lhs = where_lhs;
+        stmt->as.task.where_rhs = where_rhs;
+        stmt->as.task.where_count = where_count;
         stmt->as.task.is_coroutine = is_coroutine;
         stmt->as.task.is_async = is_async;
         free(name);
@@ -1789,6 +1845,23 @@ static VSS_Stmt *parse_statement_inner(VSS_Parser *parser) {
         VSS_Token op = parser->previous;
         consume(parser, VSS_TOKEN_IDENTIFIER, "Expected shape name after 'shape'.");
         char *name = parse_string_value(parser->previous.start, parser->previous.length);
+
+        char **lifetime_params = NULL;
+        size_t lifetime_param_count = 0;
+        if (match(parser, VSS_TOKEN_LEFT_BRACKET)) {
+            consume(parser, VSS_TOKEN_LIFETIME, "Expected lifetime parameter (e.g. 'a) in shape declaration.");
+            char *lt = parse_string_value(parser->previous.start, parser->previous.length);
+            lifetime_params = realloc(lifetime_params, sizeof(char*) * (lifetime_param_count + 1));
+            lifetime_params[lifetime_param_count++] = lt;
+            while (match(parser, VSS_TOKEN_COMMA)) {
+                consume(parser, VSS_TOKEN_LIFETIME, "Expected lifetime parameter (e.g. 'a).");
+                lt = parse_string_value(parser->previous.start, parser->previous.length);
+                lifetime_params = realloc(lifetime_params, sizeof(char*) * (lifetime_param_count + 1));
+                lifetime_params[lifetime_param_count++] = lt;
+            }
+            consume(parser, VSS_TOKEN_RIGHT_BRACKET, "Expected ']' after shape lifetime parameters.");
+        }
+
         while (match(parser, VSS_TOKEN_NEWLINE));
         
         VSS_Stmt **members = NULL;
@@ -1803,7 +1876,11 @@ static VSS_Stmt *parse_statement_inner(VSS_Parser *parser) {
             while (match(parser, VSS_TOKEN_NEWLINE));
         }
         consume(parser, VSS_TOKEN_FINISH, "Expected 'finish' to end shape declaration.");
-        return vss_stmt_new_shape(name, members, member_count, op.line, op.column);
+        VSS_Stmt *stmt = vss_stmt_new_shape(name, members, member_count, op.line, op.column);
+        stmt->as.shape_decl.lifetime_params = lifetime_params;
+        stmt->as.shape_decl.lifetime_param_count = lifetime_param_count;
+        free(name);
+        return stmt;
     }
     
     // Choices: choices

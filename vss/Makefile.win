@@ -48,7 +48,7 @@ $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) /c $< /Fo:$@
 
 clean:
-	-del /f /q src\*.obj $(TARGET) 2>NUL
+	-del /f /q src\*.obj src\systems\*.obj $(TARGET) 2>NUL
 
 test: $(TARGET)
 	$(TARGET) test

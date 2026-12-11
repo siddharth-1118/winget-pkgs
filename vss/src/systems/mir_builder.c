@@ -216,6 +216,18 @@ static void lower_block(MirBuilder *mb, VSS_Block block, bool new_scope);
 static bool lower_place(MirBuilder *mb, VSS_Expr *expr, VSS_MirPlace *out_place, VSS_SysType **out_type) {
     if (!expr) return false;
     switch (expr->kind) {
+        case VSS_EXPR_MINE: {
+            VSS_MirLocalId id = lookup_var(mb, "mine");
+            if (id == VSS_MIR_INVALID_LOCAL) {
+                vss_type_diag_emit(&mb->tc->diags, "E0400", expr->line, expr->column, NULL, NULL,
+                                   "MIR lowering: unresolved 'mine'.");
+                mb->had_error = true;
+                return false;
+            }
+            *out_place = vss_mir_place_local(id);
+            if (out_type) *out_type = mb->fn->locals[id].type;
+            return true;
+        }
         case VSS_EXPR_NAME: {
             VSS_MirLocalId id = lookup_var(mb, expr->as.name);
             if (id == VSS_MIR_INVALID_LOCAL) {
@@ -231,20 +243,17 @@ static bool lower_place(MirBuilder *mb, VSS_Expr *expr, VSS_MirPlace *out_place,
         case VSS_EXPR_FIELD_ACCESS: {
             VSS_SysType *bt = NULL;
             if (!lower_place(mb, expr->as.field_access.map, out_place, &bt)) return false;
+            if (bt && bt->kind == VSS_SYS_TYPE_REF) {
+                vss_mir_place_add_deref(out_place);
+                bt = bt->as.ref.inner;
+            }
             const char *fname = (expr->as.field_access.field && expr->as.field_access.field->kind == VSS_EXPR_STRING)
                                     ? expr->as.field_access.field->as.string
                                     : "";
             vss_mir_place_add_field(out_place, fname, 0);
             if (out_type) {
-                *out_type = mb->tc->arena.t_i64;
-                if (bt && bt->kind == VSS_SYS_TYPE_SHAPE) {
-                    for (size_t i = 0; i < bt->as.shape.field_count; i++) {
-                        if (strcmp(bt->as.shape.fields[i].name, fname) == 0) {
-                            *out_type = bt->as.shape.fields[i].type;
-                            break;
-                        }
-                    }
-                }
+                VSS_SysType *ft = vss_sys_type_shape_field(&mb->tc->arena, bt, fname);
+                *out_type = ft ? ft : mb->tc->arena.t_i64;
             }
             return true;
         }
@@ -296,6 +305,18 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
             return vss_mir_op_const_bool(&mb->tc->arena, expr->as.boolean);
         case VSS_EXPR_EMPTY:
             return vss_mir_op_const_unit(&mb->tc->arena);
+
+        case VSS_EXPR_MINE: {
+            VSS_MirLocalId id = lookup_var(mb, "mine");
+            if (id == VSS_MIR_INVALID_LOCAL) {
+                vss_type_diag_emit(&mb->tc->diags, "E0400", expr->line, expr->column, NULL, NULL,
+                                   "MIR lowering: unresolved 'mine'.");
+                mb->had_error = true;
+                return vss_mir_op_const_unit(&mb->tc->arena);
+            }
+            VSS_SysType *t = mb->fn->locals[id].type;
+            return vss_mir_op_copy_or_move(vss_mir_place_local(id), t);
+        }
 
         case VSS_EXPR_NAME: {
             VSS_MirLocalId id = lookup_var(mb, expr->as.name);
@@ -405,14 +426,16 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
 
         case VSS_EXPR_STRUCT_LITERAL: {
             const VSS_SysSymbol *sym = vss_type_env_lookup(&mb->tc->env, expr->as.struct_literal.name);
-            VSS_SysType *shp = (sym && sym->type) ? sym->type : mb->tc->arena.t_error;
+            VSS_SysType *base_shp = (sym && sym->type) ? sym->type : mb->tc->arena.t_error;
+            VSS_SysType *shp = (hint_type && hint_type->kind == VSS_SYS_TYPE_GENERIC_APP &&
+                                vss_sys_type_equals(hint_type->as.generic_app.base, base_shp))
+                                   ? hint_type
+                                   : base_shp;
             size_t cnt = expr->as.struct_literal.count;
             VSS_MirOperand *ops = cnt > 0 ? (VSS_MirOperand *)malloc(cnt * sizeof(VSS_MirOperand)) : NULL;
             for (size_t i = 0; i < cnt; i++) {
-                VSS_SysType *fhint = NULL;
-                if (shp->kind == VSS_SYS_TYPE_SHAPE && i < shp->as.shape.field_count) {
-                    fhint = shp->as.shape.fields[i].type;
-                }
+                const char *k = expr->as.struct_literal.keys[i];
+                VSS_SysType *fhint = vss_sys_type_shape_field(&mb->tc->arena, shp, k);
                 ops[i] = lower_expr(mb, expr->as.struct_literal.values[i], fhint);
             }
             VSS_MirLocalId tmp = new_temp(mb, shp, expr->line, expr->column);
@@ -466,6 +489,7 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
             term.line = expr->line;
             term.col = expr->column;
             term.as.call.callee = mb_strdup(callee_name);
+            term.as.call.callee_type = fn_t;
             term.as.call.args = args;
             term.as.call.arg_count = argc;
             term.as.call.has_dest = true;
@@ -483,17 +507,14 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
                                         ? expr->as.field_access.field->as.string
                                         : "";
                 VSS_MirPlace p = base.as.place;
-                vss_mir_place_add_field(&p, fname, 0);
-                VSS_SysType *ft = mb->tc->arena.t_i64;
                 VSS_SysType *bt = mb->fn->locals[p.local].type;
-                if (bt && bt->kind == VSS_SYS_TYPE_SHAPE) {
-                    for (size_t i = 0; i < bt->as.shape.field_count; i++) {
-                        if (strcmp(bt->as.shape.fields[i].name, fname) == 0) {
-                            ft = bt->as.shape.fields[i].type;
-                            break;
-                        }
-                    }
+                if (bt && bt->kind == VSS_SYS_TYPE_REF) {
+                    vss_mir_place_add_deref(&p);
+                    bt = bt->as.ref.inner;
                 }
+                vss_mir_place_add_field(&p, fname, 0);
+                VSS_SysType *ft = vss_sys_type_shape_field(&mb->tc->arena, bt, fname);
+                if (!ft) ft = mb->tc->arena.t_i64;
                 return vss_mir_op_copy_or_move(p, ft);
             }
             return base;
@@ -570,12 +591,32 @@ static void lower_block(MirBuilder *mb, VSS_Block block, bool new_scope) {
 }
 
 static void lower_task_decl(MirBuilder *mb_parent, VSS_Stmt *stmt) {
+    const VSS_SysSymbol *fn_sym = vss_type_env_lookup(&mb_parent->tc->env, stmt->as.task.name);
+    VSS_SysType *fn_t = (fn_sym && fn_sym->type && fn_sym->type->kind == VSS_SYS_TYPE_FN) ? fn_sym->type : NULL;
+
+    size_t lt_mark = mb_parent->tc->lifetime_count;
+    if (fn_t && fn_t->as.fn.lifetime_param_count > 0) {
+        vss_sys_checker_push_lifetimes(mb_parent->tc,
+                                       (const char **)fn_t->as.fn.lifetime_params,
+                                       fn_t->as.fn.lifetime_ids,
+                                       fn_t->as.fn.lifetime_param_count,
+                                       &lt_mark);
+    }
+
     size_t pc = stmt->as.task.param_count;
-    VSS_SysType *ret_t = stmt->as.task.return_type
-                             ? vss_sys_resolve_type_name(mb_parent->tc, stmt->as.task.return_type, stmt->line, stmt->column)
-                             : mb_parent->tc->arena.t_unit;
+    VSS_SysType *ret_t = fn_t ? fn_t->as.fn.ret
+                              : (stmt->as.task.return_type
+                                     ? vss_sys_resolve_type_name(mb_parent->tc, stmt->as.task.return_type, stmt->line, stmt->column)
+                                     : mb_parent->tc->arena.t_unit);
 
     VSS_MirFunction *fn = vss_mir_function_new(stmt->as.task.name, ret_t, stmt->line, stmt->column);
+    if (fn_t && fn_t->as.fn.outlives_count > 0) {
+        fn->outlives_count = fn_t->as.fn.outlives_count;
+        fn->outlives_lhs = (uint32_t *)malloc(fn->outlives_count * sizeof(uint32_t));
+        fn->outlives_rhs = (uint32_t *)malloc(fn->outlives_count * sizeof(uint32_t));
+        memcpy(fn->outlives_lhs, fn_t->as.fn.outlives_lhs, fn->outlives_count * sizeof(uint32_t));
+        memcpy(fn->outlives_rhs, fn_t->as.fn.outlives_rhs, fn->outlives_count * sizeof(uint32_t));
+    }
     vss_mir_program_add_function(mb_parent->prog, fn);
 
     MirBuilder mb;
@@ -590,7 +631,9 @@ static void lower_task_decl(MirBuilder *mb_parent, VSS_Stmt *stmt) {
     push_scope(&mb);
 
     for (size_t i = 0; i < pc; i++) {
-        VSS_SysType *pt = vss_sys_resolve_type_name(mb.tc, stmt->as.task.param_types[i], stmt->line, stmt->column);
+        VSS_SysType *pt = (fn_t && i < fn_t->as.fn.param_count)
+                              ? fn_t->as.fn.params[i]
+                              : vss_sys_resolve_type_name(mb.tc, stmt->as.task.param_types[i], stmt->line, stmt->column);
         VSS_MirLocalId pid = vss_mir_add_local(fn, stmt->as.task.params[i], pt, false, true, false, 0, stmt->line, stmt->column);
         bind_var(&mb, stmt->as.task.params[i], pid);
     }
@@ -608,6 +651,7 @@ static void lower_task_decl(MirBuilder *mb_parent, VSS_Stmt *stmt) {
         emit_term(&mb, ret_term);
     }
     pop_scope(&mb, false, stmt->line, stmt->column);
+    vss_sys_checker_pop_lifetimes(mb_parent->tc, lt_mark);
     if (mb.had_error) mb_parent->had_error = true;
 }
 

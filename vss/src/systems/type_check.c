@@ -15,6 +15,11 @@ void vss_sys_checker_init(VSS_SysTypeChecker *tc, const char *source_text) {
     vss_type_env_init(&tc->env);
     vss_type_diag_init(&tc->diags, source_text);
     tc->current_return_type = tc->arena.t_unit;
+    tc->current_self_type = NULL;
+    tc->lifetimes = NULL;
+    tc->lifetime_count = 0;
+    tc->lifetime_capacity = 0;
+    tc->next_region_id = VSS_REGION_PARAM_BASE;
     tc->in_loop = false;
     register_builtin_types_and_fns(tc);
 }
@@ -23,8 +28,57 @@ void vss_sys_checker_free(VSS_SysTypeChecker *tc) {
     vss_type_diag_free(&tc->diags);
     vss_type_env_free(&tc->env);
     vss_type_arena_free(&tc->arena);
+    for (size_t i = 0; i < tc->lifetime_count; i++) {
+        free(tc->lifetimes[i].name);
+    }
+    free(tc->lifetimes);
+    tc->lifetimes = NULL;
+    tc->lifetime_count = 0;
+    tc->lifetime_capacity = 0;
     tc->current_return_type = NULL;
+    tc->current_self_type = NULL;
     tc->in_loop = false;
+}
+
+void vss_sys_checker_push_lifetimes(VSS_SysTypeChecker *tc,
+                                    const char **names,
+                                    const uint32_t *ids,
+                                    size_t count,
+                                    size_t *out_mark) {
+    if (out_mark) *out_mark = tc->lifetime_count;
+    for (size_t i = 0; i < count; i++) {
+        if (tc->lifetime_count >= tc->lifetime_capacity) {
+            size_t cap = tc->lifetime_capacity == 0 ? 8 : tc->lifetime_capacity * 2;
+            tc->lifetimes = (VSS_SysLifetimeBinding *)realloc(tc->lifetimes, cap * sizeof(VSS_SysLifetimeBinding));
+            tc->lifetime_capacity = cap;
+        }
+        size_t len = names[i] ? strlen(names[i]) : 0;
+        char *copy = (char *)malloc(len + 1);
+        if (names[i]) memcpy(copy, names[i], len + 1);
+        else copy[0] = '\0';
+        tc->lifetimes[tc->lifetime_count].name = copy;
+        tc->lifetimes[tc->lifetime_count].region_id = ids[i];
+        tc->lifetime_count++;
+    }
+}
+
+void vss_sys_checker_pop_lifetimes(VSS_SysTypeChecker *tc, size_t mark) {
+    while (tc->lifetime_count > mark) {
+        tc->lifetime_count--;
+        free(tc->lifetimes[tc->lifetime_count].name);
+    }
+}
+
+uint32_t vss_sys_checker_lookup_lifetime(const VSS_SysTypeChecker *tc, const char *name) {
+    if (!name) return 0;
+    if (strcmp(name, "'static") == 0) return VSS_REGION_STATIC;
+    if (!tc) return 0;
+    for (size_t i = tc->lifetime_count; i > 0; i--) {
+        if (strcmp(tc->lifetimes[i - 1].name, name) == 0) {
+            return tc->lifetimes[i - 1].region_id;
+        }
+    }
+    return 0;
 }
 
 bool vss_sys_source_has_systems_profile(const char *source_text) {
@@ -98,12 +152,55 @@ VSS_SysType *vss_sys_resolve_type_name(VSS_SysTypeChecker *tc, const char *type_
     memcpy(trimmed, type_str, len);
     trimmed[len] = '\0';
 
-    /* 0. Reference types: view T / edit T */
+    /* 0. Reference types: view ['a] T / edit ['a] T */
     if (strncmp(trimmed, "view ", 5) == 0 || strncmp(trimmed, "edit ", 5) == 0) {
         bool is_mut = (trimmed[0] == 'e');
-        VSS_SysType *inner = vss_sys_resolve_type_name(tc, trimmed + 5, line, col);
+        const char *rest = trimmed + 5;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        uint32_t rid = VSS_REGION_ANONYMOUS;
+        char *lt_name = NULL;
+        if (*rest == '\'') {
+            const char *lt_start = rest;
+            while (*rest && !isspace((unsigned char)*rest)) rest++;
+            size_t lt_len = (size_t)(rest - lt_start);
+            lt_name = (char *)malloc(lt_len + 1);
+            memcpy(lt_name, lt_start, lt_len);
+            lt_name[lt_len] = '\0';
+            rid = vss_sys_checker_lookup_lifetime(tc, lt_name);
+            if (rid == 0) {
+                vss_type_diag_emit(&tc->diags, "E0322", line, col, NULL, lt_name,
+                                   "Undeclared lifetime '%s'.", lt_name);
+                free(lt_name);
+                free(trimmed);
+                return tc->arena.t_error;
+            }
+            while (*rest == ' ' || *rest == '\t') rest++;
+        }
+        VSS_SysType *inner = vss_sys_resolve_type_name(tc, rest, line, col);
+        VSS_SysType *ref_t = vss_sys_type_ref_with_region(&tc->arena, inner, is_mut, rid, lt_name);
+        free(lt_name);
         free(trimmed);
-        return vss_sys_type_ref(&tc->arena, inner, is_mut);
+        return ref_t;
+    }
+
+    /* 0b. Self type inside shape methods */
+    if (strcmp(trimmed, "Self") == 0 && tc->current_self_type) {
+        free(trimmed);
+        return tc->current_self_type;
+    }
+
+    /* 0c. Explicit lifetime argument in generic application */
+    if (trimmed[0] == '\'') {
+        uint32_t rid = vss_sys_checker_lookup_lifetime(tc, trimmed);
+        if (rid == 0) {
+            vss_type_diag_emit(&tc->diags, "E0322", line, col, NULL, trimmed,
+                               "Undeclared lifetime '%s'.", trimmed);
+            free(trimmed);
+            return tc->arena.t_error;
+        }
+        VSS_SysType *lt_t = vss_sys_type_lifetime(&tc->arena, trimmed, rid);
+        free(trimmed);
+        return lt_t;
     }
 
     /* 1. Primitive lookup */
@@ -319,6 +416,16 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
         case VSS_EXPR_EMPTY:
             return tc->arena.t_unit;
 
+        case VSS_EXPR_MINE: {
+            const VSS_SysSymbol *sym = vss_type_env_lookup(&tc->env, "mine");
+            if (!sym) {
+                vss_type_diag_emit(&tc->diags, "E0102", expr->line, expr->column, NULL, NULL,
+                                   "Use of 'mine' outside method scope.");
+                return tc->arena.t_error;
+            }
+            return sym->type ? sym->type : tc->arena.t_error;
+        }
+
         case VSS_EXPR_NAME: {
             const VSS_SysSymbol *sym = vss_type_env_lookup(&tc->env, expr->as.name);
             if (!sym) {
@@ -464,17 +571,18 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
         case VSS_EXPR_FIELD_ACCESS: {
             VSS_SysType *recv_t = vss_sys_check_expr(tc, expr->as.field_access.map);
             if (recv_t->kind == VSS_SYS_TYPE_ERROR) return tc->arena.t_error;
+            if (recv_t->kind == VSS_SYS_TYPE_REF) recv_t = recv_t->as.ref.inner;
             const char *fname = (expr->as.field_access.field && expr->as.field_access.field->kind == VSS_EXPR_STRING)
                                     ? expr->as.field_access.field->as.string
                                     : NULL;
-            if (recv_t->kind == VSS_SYS_TYPE_SHAPE && fname) {
-                for (size_t i = 0; i < recv_t->as.shape.field_count; i++) {
-                    if (strcmp(recv_t->as.shape.fields[i].name, fname) == 0) {
-                        return recv_t->as.shape.fields[i].type;
-                    }
-                }
+            if ((recv_t->kind == VSS_SYS_TYPE_SHAPE || recv_t->kind == VSS_SYS_TYPE_GENERIC_APP) && fname) {
+                VSS_SysType *ft = vss_sys_type_shape_field(&tc->arena, recv_t, fname);
+                if (ft) return ft;
+                const char *sname = (recv_t->kind == VSS_SYS_TYPE_SHAPE)
+                                        ? recv_t->as.shape.name
+                                        : recv_t->as.generic_app.base->as.shape.name;
                 vss_type_diag_emit(&tc->diags, "E0212", expr->line, expr->column, NULL, NULL,
-                                   "Shape '%s' has no field '%s'.", recv_t->as.shape.name, fname);
+                                   "Shape '%s' has no field '%s'.", sname, fname);
                 return tc->arena.t_error;
             }
             if (recv_t->kind == VSS_SYS_TYPE_CHOICES && fname) {
@@ -768,9 +876,39 @@ bool vss_sys_check_stmt(VSS_SysTypeChecker *tc, VSS_Stmt *stmt) {
             return true;
 
         case VSS_STMT_TASK: {
+            size_t lt_mark = 0;
+            size_t ltc = stmt->as.task.lifetime_param_count;
+            uint32_t *lt_ids = ltc > 0 ? (uint32_t *)malloc(ltc * sizeof(uint32_t)) : NULL;
+            for (size_t i = 0; i < ltc; i++) {
+                lt_ids[i] = tc->next_region_id++;
+            }
+            if (ltc > 0) {
+                vss_sys_checker_push_lifetimes(tc, (const char **)stmt->as.task.lifetime_params, lt_ids, ltc, &lt_mark);
+            } else {
+                lt_mark = tc->lifetime_count;
+            }
+
+            size_t wc = stmt->as.task.where_count;
+            uint32_t *w_lhs = wc > 0 ? (uint32_t *)malloc(wc * sizeof(uint32_t)) : NULL;
+            uint32_t *w_rhs = wc > 0 ? (uint32_t *)malloc(wc * sizeof(uint32_t)) : NULL;
+            bool ok = true;
+            for (size_t i = 0; i < wc; i++) {
+                w_lhs[i] = vss_sys_checker_lookup_lifetime(tc, stmt->as.task.where_lhs[i]);
+                w_rhs[i] = vss_sys_checker_lookup_lifetime(tc, stmt->as.task.where_rhs[i]);
+                if (w_lhs[i] == 0) {
+                    vss_type_diag_emit(&tc->diags, "E0322", stmt->line, stmt->column, NULL, stmt->as.task.where_lhs[i],
+                                       "Undeclared lifetime '%s' in 'where' clause.", stmt->as.task.where_lhs[i]);
+                    ok = false;
+                }
+                if (w_rhs[i] == 0) {
+                    vss_type_diag_emit(&tc->diags, "E0322", stmt->line, stmt->column, NULL, stmt->as.task.where_rhs[i],
+                                       "Undeclared lifetime '%s' in 'where' clause.", stmt->as.task.where_rhs[i]);
+                    ok = false;
+                }
+            }
+
             size_t pc = stmt->as.task.param_count;
             VSS_SysType **ptypes = pc > 0 ? (VSS_SysType **)malloc(pc * sizeof(VSS_SysType *)) : NULL;
-            bool ok = true;
             for (size_t i = 0; i < pc; i++) {
                 const char *pt_str = (stmt->as.task.param_types && stmt->as.task.param_types[i])
                                          ? stmt->as.task.param_types[i]
@@ -792,6 +930,13 @@ bool vss_sys_check_stmt(VSS_SysTypeChecker *tc, VSS_Stmt *stmt) {
             if (ret_t->kind == VSS_SYS_TYPE_ERROR) ok = false;
 
             VSS_SysType *fn_t = vss_sys_type_fn(&tc->arena, ptypes, pc, ret_t);
+            vss_sys_type_fn_set_lifetimes(&tc->arena, fn_t,
+                                          (const char **)stmt->as.task.lifetime_params, lt_ids, ltc,
+                                          w_lhs, w_rhs, wc);
+            free(lt_ids);
+            free(w_lhs);
+            free(w_rhs);
+
             if (!vss_type_env_define(&tc->env, stmt->as.task.name, VSS_SYM_FN, fn_t, false, stmt->line, stmt->column)) {
                 vss_type_diag_emit(&tc->diags, "E0103", stmt->line, stmt->column, NULL, NULL,
                                    "Duplicate task declaration '%s'.", stmt->as.task.name);
@@ -822,6 +967,7 @@ bool vss_sys_check_stmt(VSS_SysTypeChecker *tc, VSS_Stmt *stmt) {
             }
             tc->current_return_type = prev_ret;
             vss_type_env_pop_scope(&tc->env);
+            vss_sys_checker_pop_lifetimes(tc, lt_mark);
             return ok;
         }
 
@@ -841,7 +987,21 @@ bool vss_sys_check_stmt(VSS_SysTypeChecker *tc, VSS_Stmt *stmt) {
         }
 
         case VSS_STMT_SHAPE: {
-            VSS_SysType *shp = vss_sys_type_shape(&tc->arena, stmt->as.shape_decl.name, NULL, 0);
+            size_t ltc = stmt->as.shape_decl.lifetime_param_count;
+            VSS_SysType *shp = vss_sys_type_shape(&tc->arena, stmt->as.shape_decl.name,
+                                                  (const char **)stmt->as.shape_decl.lifetime_params, ltc);
+            size_t lt_mark = 0;
+            uint32_t *lt_ids = ltc > 0 ? (uint32_t *)malloc(ltc * sizeof(uint32_t)) : NULL;
+            for (size_t i = 0; i < ltc; i++) {
+                lt_ids[i] = tc->next_region_id++;
+            }
+            if (ltc > 0) {
+                vss_sys_checker_push_lifetimes(tc, (const char **)stmt->as.shape_decl.lifetime_params, lt_ids, ltc, &lt_mark);
+            } else {
+                lt_mark = tc->lifetime_count;
+            }
+            free(lt_ids);
+
             size_t fc = stmt->as.shape_decl.member_count;
             VSS_SysField *fields = fc > 0 ? (VSS_SysField *)malloc(fc * sizeof(VSS_SysField)) : NULL;
             size_t actual_fc = 0;
@@ -857,12 +1017,32 @@ bool vss_sys_check_stmt(VSS_SysTypeChecker *tc, VSS_Stmt *stmt) {
                         vss_type_diag_emit(&tc->diags, "E0205", m->line, m->column, NULL, NULL,
                                            "Shape field '%s' requires an explicit type.", m->as.field_decl.name);
                         ok = false;
+                    } else if (fields[actual_fc].type->kind == VSS_SYS_TYPE_ERROR) {
+                        ok = false;
                     }
                     actual_fc++;
                 }
             }
             vss_sys_type_shape_set_fields(&tc->arena, shp, fields, actual_fc);
             free(fields);
+
+            /* Check shape methods (including `task drop`) with Self bound */
+            VSS_SysType *prev_self = tc->current_self_type;
+            tc->current_self_type = shp;
+            vss_type_env_push_scope(&tc->env);
+            for (size_t i = 0; i < fc; i++) {
+                VSS_Stmt *m = stmt->as.shape_decl.members[i];
+                if (m && m->kind == VSS_STMT_TASK) {
+                    if (strcmp(m->as.task.name, "drop") == 0) {
+                        vss_sys_type_shape_set_has_drop(shp, true);
+                    }
+                    if (!vss_sys_check_stmt(tc, m)) ok = false;
+                }
+            }
+            vss_type_env_pop_scope(&tc->env);
+            tc->current_self_type = prev_self;
+            vss_sys_checker_pop_lifetimes(tc, lt_mark);
+
             if (!vss_type_env_define(&tc->env, stmt->as.shape_decl.name, VSS_SYM_TYPE, shp, false, stmt->line, stmt->column)) {
                 vss_type_diag_emit(&tc->diags, "E0103", stmt->line, stmt->column, NULL, NULL,
                                    "Duplicate type '%s'.", stmt->as.shape_decl.name);

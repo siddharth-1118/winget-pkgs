@@ -21,8 +21,8 @@ typedef struct {
 /* Returns true if two MIR places may alias/overlap (conservative for dynamic indices). */
 bool vss_borrow_places_conflict(const VSS_MirPlace *a, const VSS_MirPlace *b);
 
-/* Runs CFG-based borrow checking and conservative lexical lifetime enforcement across all functions.
- * Emits E0310-E0321 diagnostics into diags.
+/* Runs CFG-based borrow checking, NLL liveness, explicit 'a outlives, and drop-check across all functions.
+ * Emits E0310-E0323 diagnostics into diags.
  * Returns true iff zero borrow/lifetime errors were found. */
 bool vss_borrow_check_program(const VSS_MirProgram *prog, VSS_TypeDiagList *diags);
 bool vss_borrow_check_function(const VSS_MirFunction *fn, VSS_TypeDiagList *diags);

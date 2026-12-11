@@ -144,6 +144,8 @@ void vss_mir_function_free(VSS_MirFunction *fn) {
         mir_terminator_free(&bb->terminator);
     }
     free(fn->blocks);
+    free(fn->outlives_lhs);
+    free(fn->outlives_rhs);
     free(fn);
 }
 

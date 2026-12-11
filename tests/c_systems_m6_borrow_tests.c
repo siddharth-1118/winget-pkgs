@@ -93,23 +93,27 @@ static void test_mutable_borrowing(void) {
     vss_mir_program_free(&prog);
     vss_sys_checker_free(&tc);
 
-    /* Second simultaneous mutable borrow -> E0311 */
+    /* Second simultaneous mutable borrow (overlapping live ranges) -> E0311 */
     const char *bad_two_edit =
         "profile systems\n"
         "make value: i64 = 10\n"
         "make r1: edit i64 = edit value\n"
-        "make r2: edit i64 = edit value\n";
+        "make r2: edit i64 = edit value\n"
+        "*r1 = 20\n"
+        "say *r2\n";
     assert(!run_borrow_pipeline(bad_two_edit, &tc, &prog));
     assert(vss_type_diag_has_code(&tc.diags, "E0311"));
     vss_mir_program_free(&prog);
     vss_sys_checker_free(&tc);
 
-    /* Immutable borrow during mutable borrow -> E0311 */
+    /* Immutable borrow during mutable borrow (overlapping live ranges) -> E0311 */
     const char *bad_view_during_edit =
         "profile systems\n"
         "make value: i64 = 10\n"
         "make r1: edit i64 = edit value\n"
-        "make r2: view i64 = view value\n";
+        "make r2: view i64 = view value\n"
+        "*r1 = 20\n"
+        "say *r2\n";
     assert(!run_borrow_pipeline(bad_view_during_edit, &tc, &prog));
     assert(vss_type_diag_has_code(&tc.diags, "E0311"));
     vss_mir_program_free(&prog);
@@ -120,7 +124,8 @@ static void test_mutable_borrowing(void) {
         "profile systems\n"
         "make value: i64 = 10\n"
         "make r1: edit i64 = edit value\n"
-        "say value\n";
+        "say value\n"
+        "*r1 = 20\n";
     assert(!run_borrow_pipeline(bad_direct, &tc, &prog));
     assert(vss_type_diag_has_code(&tc.diags, "E0314"));
     vss_mir_program_free(&prog);
@@ -173,13 +178,14 @@ static void test_ownership_and_borrow_interaction(void) {
         "profile systems\n"
         "make s: Text = \"hi\"\n"
         "make r: view Text = view s\n"
-        "make t: Text = s\n";
+        "make t: Text = s\n"
+        "say *r\n";
     assert(!run_borrow_pipeline(move_borrowed, &tc, &prog));
     assert(vss_type_diag_has_code(&tc.diags, "E0314"));
     vss_mir_program_free(&prog);
     vss_sys_checker_free(&tc);
 
-    /* Direct MIR drop while borrowed -> E0315 */
+    /* Direct MIR drop while borrowed (r used after DROP) -> E0315 */
     VSS_TypeArena arena;
     vss_type_arena_init(&arena);
     VSS_TypeDiagList diags;
@@ -187,6 +193,7 @@ static void test_ownership_and_borrow_interaction(void) {
     VSS_MirFunction *fn = vss_mir_function_new("drop_borrowed", arena.t_unit, 1, 1);
     VSS_MirLocalId x = vss_mir_add_local(fn, "x", arena.t_text, true, true, false, 0, 1, 1);
     VSS_MirLocalId r = vss_mir_add_local(fn, "r", vss_sys_type_ref(&arena, arena.t_text, false), false, false, false, 0, 2, 1);
+    VSS_MirLocalId u = vss_mir_add_local(fn, "u", arena.t_text, false, false, true, 0, 4, 1);
     VSS_MirBlockId bb = vss_mir_add_block(fn, 1, 1);
     VSS_MirStmt s1;
     memset(&s1, 0, sizeof(s1));
@@ -203,6 +210,15 @@ static void test_ownership_and_borrow_interaction(void) {
     s2.line = 3; s2.col = 1;
     s2.as.drop.place = vss_mir_place_local(x);
     vss_mir_block_append_stmt(&fn->blocks[bb], s2);
+    VSS_MirStmt s3;
+    memset(&s3, 0, sizeof(s3));
+    s3.kind = VSS_MIR_STMT_ASSIGN;
+    s3.line = 4; s3.col = 1;
+    s3.as.assign.dest = vss_mir_place_local(u);
+    s3.as.assign.rvalue.kind = VSS_MIR_RVAL_USE;
+    s3.as.assign.rvalue.as.use.kind = VSS_MIR_OP_COPY;
+    s3.as.assign.rvalue.as.use.as.place = vss_mir_place_local(r);
+    vss_mir_block_append_stmt(&fn->blocks[bb], s3);
     VSS_MirTerminator rt;
     memset(&rt, 0, sizeof(rt));
     rt.kind = VSS_MIR_TERM_RETURN;
@@ -340,7 +356,8 @@ static void test_aliasing_projections_and_indices(void) {
         "finish\n"
         "make p: Pair = Pair { x: 1, y: 2 }\n"
         "make rx: view i64 = view p.x\n"
-        "make rx2: edit i64 = edit p.x\n";
+        "make rx2: edit i64 = edit p.x\n"
+        "say *rx + *rx2\n";
     assert(!run_borrow_pipeline(same_field, &tc, &prog));
     assert(vss_type_diag_has_code(&tc.diags, "E0311"));
     vss_mir_program_free(&prog);
@@ -353,7 +370,8 @@ static void test_aliasing_projections_and_indices(void) {
         "make i: i64 = 0\n"
         "make j: i64 = 1\n"
         "make r1: edit i64 = edit arr item i\n"
-        "make r2: view i64 = view arr item j\n";
+        "make r2: view i64 = view arr item j\n"
+        "*r1 = *r2\n";
     assert(!run_borrow_pipeline(dyn_index, &tc, &prog));
     assert(vss_type_diag_has_code(&tc.diags, "E0311"));
     vss_mir_program_free(&prog);

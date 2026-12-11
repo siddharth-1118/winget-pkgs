@@ -117,7 +117,8 @@ typedef enum {
     VSS_TOKEN_FINALLY,
 
     // VSS Systems Type Syntax
-    VSS_TOKEN_SEMICOLON
+    VSS_TOKEN_SEMICOLON,
+    VSS_TOKEN_LIFETIME
 } VSS_TokenType;
 
 typedef struct {

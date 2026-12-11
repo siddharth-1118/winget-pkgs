@@ -35,8 +35,13 @@ typedef enum {
     VSS_SYS_TYPE_CHOICES,    /* Nominal tagged enum */
     VSS_SYS_TYPE_GENERIC_PARAM, /* T */
     VSS_SYS_TYPE_GENERIC_APP,   /* Base[Arg1, ...] (e.g. Option[T], Result[T, E]) */
-    VSS_SYS_TYPE_REF            /* view T / edit T */
+    VSS_SYS_TYPE_REF,           /* view T / edit T */
+    VSS_SYS_TYPE_LIFETIME       /* 'a, 'static */
 } VSS_SysTypeKind;
+
+#define VSS_REGION_ANONYMOUS 0u
+#define VSS_REGION_STATIC 1u
+#define VSS_REGION_PARAM_BASE 2u
 
 typedef struct VSS_SysType VSS_SysType;
 
@@ -70,6 +75,12 @@ struct VSS_SysType {
             VSS_SysType **params;
             size_t param_count;
             VSS_SysType *ret;
+            char **lifetime_params;
+            size_t lifetime_param_count;
+            uint32_t *lifetime_ids;
+            uint32_t *outlives_lhs;
+            uint32_t *outlives_rhs;
+            size_t outlives_count;
         } fn;
         struct {
             char *name;
@@ -77,6 +88,7 @@ struct VSS_SysType {
             size_t field_count;
             char **generic_params;
             size_t generic_param_count;
+            bool has_drop;
         } shape;
         struct {
             char *name;
@@ -98,7 +110,12 @@ struct VSS_SysType {
             VSS_SysType *inner;
             bool is_mut;
             uint32_t region_id;
+            char *region_name;
         } ref;
+        struct {
+            char *name;
+            uint32_t region_id;
+        } lifetime;
     } as;
 };
 
@@ -154,6 +171,25 @@ void vss_sys_type_choices_set_variants(VSS_TypeArena *arena, VSS_SysType *choice
 VSS_SysType *vss_sys_type_generic_param(VSS_TypeArena *arena, const char *name, uint32_t index);
 VSS_SysType *vss_sys_type_generic_app(VSS_TypeArena *arena, VSS_SysType *base, VSS_SysType **args, size_t arg_count);
 VSS_SysType *vss_sys_type_ref(VSS_TypeArena *arena, VSS_SysType *inner, bool is_mut);
+VSS_SysType *vss_sys_type_ref_with_region(VSS_TypeArena *arena,
+                                          VSS_SysType *inner,
+                                          bool is_mut,
+                                          uint32_t region_id,
+                                          const char *region_name);
+VSS_SysType *vss_sys_type_lifetime(VSS_TypeArena *arena, const char *name, uint32_t region_id);
+void vss_sys_type_fn_set_lifetimes(VSS_TypeArena *arena,
+                                   VSS_SysType *fn_type,
+                                   const char **lt_names,
+                                   const uint32_t *lt_ids,
+                                   size_t lt_count,
+                                   const uint32_t *outlives_lhs,
+                                   const uint32_t *outlives_rhs,
+                                   size_t outlives_count);
+void vss_sys_type_shape_set_has_drop(VSS_SysType *shape, bool has_drop);
+VSS_SysType *vss_sys_type_shape_field(VSS_TypeArena *arena, const VSS_SysType *shape_or_app, const char *field_name);
+bool vss_sys_type_contains_ref(const VSS_SysType *t);
+bool vss_sys_type_requires_dropck(const VSS_SysType *t);
+uint32_t vss_sys_type_primary_region(const VSS_SysType *t);
 
 /* Convenience constructors for Option[T] and Result[T, E] */
 VSS_SysType *vss_sys_type_option(VSS_TypeArena *arena, VSS_SysType *inner);

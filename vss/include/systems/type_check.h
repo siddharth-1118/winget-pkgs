@@ -11,15 +11,33 @@ extern "C" {
 #endif
 
 typedef struct {
+    char *name;
+    uint32_t region_id;
+} VSS_SysLifetimeBinding;
+
+typedef struct {
     VSS_TypeArena arena;
     VSS_TypeEnv env;
     VSS_TypeDiagList diags;
     VSS_SysType *current_return_type;
+    VSS_SysType *current_self_type;
+    VSS_SysLifetimeBinding *lifetimes;
+    size_t lifetime_count;
+    size_t lifetime_capacity;
+    uint32_t next_region_id;
     bool in_loop;
 } VSS_SysTypeChecker;
 
 void vss_sys_checker_init(VSS_SysTypeChecker *tc, const char *source_text);
 void vss_sys_checker_free(VSS_SysTypeChecker *tc);
+
+void vss_sys_checker_push_lifetimes(VSS_SysTypeChecker *tc,
+                                    const char **names,
+                                    const uint32_t *ids,
+                                    size_t count,
+                                    size_t *out_mark);
+void vss_sys_checker_pop_lifetimes(VSS_SysTypeChecker *tc, size_t mark);
+uint32_t vss_sys_checker_lookup_lifetime(const VSS_SysTypeChecker *tc, const char *name);
 
 /* Detects whether source begins with `profile systems` (ignoring leading blank lines / `note` comments). */
 bool vss_sys_source_has_systems_profile(const char *source_text);
