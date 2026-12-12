@@ -506,6 +506,21 @@ static void check_operand_borrow(const VSS_MirFunction *fn,
     if (p->local >= fn->local_count) return;
 
     if (op->kind == VSS_MIR_OP_MOVE) {
+        if (has_deref_proj(p)) {
+            const VSS_SysType *lt = fn->locals[p->local].type;
+            if (lt && lt->kind == VSS_SYS_TYPE_REF && lt->as.ref.is_mut) {
+                if (st->own[p->local] != VSS_OWN_INIT) {
+                    check_place_conflict(fn, loans, loan_count, st, p, true, "Cannot move", diags, line, col, emit_diags);
+                    return;
+                }
+                if (emit_diags) {
+                    vss_type_diag_emit(diags, "E0316", line, col, NULL, NULL,
+                                       "Cannot move out of 'edit' reference '%s' (would leave borrowed owner uninitialized).",
+                                       fn->locals[p->local].name);
+                }
+                return;
+            }
+        }
         check_place_conflict(fn, loans, loan_count, st, p, true, "Cannot move", diags, line, col, emit_diags);
         if (!has_deref_proj(p) && p->proj_count == 0) {
             st->own[p->local] = VSS_OWN_MOVED;
@@ -922,6 +937,13 @@ bool vss_borrow_check_function(const VSS_MirFunction *fn, VSS_TypeDiagList *diag
 
     VSS_MirCfg cfg;
     vss_mir_cfg_build(&cfg, fn);
+    if (!vss_mir_cfg_validate(fn, &cfg)) {
+        vss_type_diag_emit(diags, "E0400", fn->line, fn->col, NULL, NULL,
+                           "Invalid MIR control-flow graph in function '%s'.", fn->name);
+        vss_mir_cfg_free(&cfg);
+        free(loans);
+        return false;
+    }
 
     NllLiveness lv;
     compute_nll_liveness(fn, &cfg, &lv);

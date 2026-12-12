@@ -559,7 +559,29 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
                                    "Array/slice index must be an integer, got '%s'.", ibuf);
                 return tc->arena.t_error;
             }
-            if (seq_t->kind == VSS_SYS_TYPE_ARRAY) return seq_t->as.array.elem;
+            if (seq_t->kind == VSS_SYS_TYPE_ARRAY) {
+                VSS_Expr *idx_expr = expr->as.item_access.index;
+                bool has_const = false;
+                long long const_idx = 0;
+                if (idx_expr->kind == VSS_EXPR_NUMBER && !idx_expr->is_float_literal) {
+                    has_const = true;
+                    const_idx = (long long)idx_expr->as.number;
+                } else if (idx_expr->kind == VSS_EXPR_UNARY &&
+                           idx_expr->as.unary.op == VSS_TOKEN_MINUS &&
+                           idx_expr->as.unary.operand &&
+                           idx_expr->as.unary.operand->kind == VSS_EXPR_NUMBER &&
+                           !idx_expr->as.unary.operand->is_float_literal) {
+                    has_const = true;
+                    const_idx = -(long long)idx_expr->as.unary.operand->as.number;
+                }
+                if (has_const && (const_idx < 0 || (size_t)const_idx >= seq_t->as.array.len)) {
+                    vss_type_diag_emit(&tc->diags, "E0215", expr->line, expr->column, NULL, NULL,
+                                       "Array index %lld is out of bounds for array of length %zu.",
+                                       const_idx, seq_t->as.array.len);
+                    return tc->arena.t_error;
+                }
+                return seq_t->as.array.elem;
+            }
             if (seq_t->kind == VSS_SYS_TYPE_SLICE) return seq_t->as.slice.elem;
             char sbuf[128];
             vss_sys_type_to_string(seq_t, sbuf, sizeof(sbuf));
