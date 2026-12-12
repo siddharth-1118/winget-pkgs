@@ -20,6 +20,7 @@ typedef struct MirScope {
 typedef struct MirLoopCtx {
     VSS_MirBlockId header_bb;
     VSS_MirBlockId exit_bb;
+    MirScope *outer_scope;
     struct MirLoopCtx *parent;
 } MirLoopCtx;
 
@@ -701,6 +702,10 @@ static void lower_stmt(MirBuilder *mb, VSS_Stmt *stmt) {
 
         case VSS_STMT_SAY: {
             VSS_MirOperand val = lower_expr(mb, stmt->as.say.expression, NULL);
+            if (val.kind == VSS_MIR_OP_MOVE && val.as.place.proj_count > 0) {
+                /* `say *r` / `say p.field` reads the projected value without moving out of a borrow. */
+                val.kind = VSS_MIR_OP_COPY;
+            }
             VSS_MirOperand *args = (VSS_MirOperand *)malloc(sizeof(VSS_MirOperand));
             args[0] = val;
             VSS_MirBlockId next_bb = vss_mir_add_block(mb->fn, stmt->line, stmt->column);
@@ -794,6 +799,7 @@ static void lower_stmt(MirBuilder *mb, VSS_Stmt *stmt) {
             MirLoopCtx lctx;
             lctx.header_bb = header_bb;
             lctx.exit_bb = exit_bb;
+            lctx.outer_scope = mb->scope;
             lctx.parent = mb->loop;
             mb->loop = &lctx;
 
@@ -816,6 +822,9 @@ static void lower_stmt(MirBuilder *mb, VSS_Stmt *stmt) {
 
         case VSS_STMT_LEAVE: {
             if (mb->loop) {
+                for (MirScope *s = mb->scope; s != NULL && s != mb->loop->outer_scope; s = s->parent) {
+                    emit_scope_drops(mb, s, stmt->line, stmt->column);
+                }
                 VSS_MirTerminator gt;
                 memset(&gt, 0, sizeof(gt));
                 gt.kind = VSS_MIR_TERM_GOTO;
@@ -829,6 +838,9 @@ static void lower_stmt(MirBuilder *mb, VSS_Stmt *stmt) {
 
         case VSS_STMT_SKIP: {
             if (mb->loop) {
+                for (MirScope *s = mb->scope; s != NULL && s != mb->loop->outer_scope; s = s->parent) {
+                    emit_scope_drops(mb, s, stmt->line, stmt->column);
+                }
                 VSS_MirTerminator gt;
                 memset(&gt, 0, sizeof(gt));
                 gt.kind = VSS_MIR_TERM_GOTO;

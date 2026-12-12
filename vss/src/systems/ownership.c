@@ -111,6 +111,8 @@ static void check_rvalue(const VSS_MirFunction *fn,
         case VSS_MIR_RVAL_OPTION_SOME:
             check_operand(fn, &rv->as.option_some.inner, states, diags, line, col, emit_diags);
             break;
+        case VSS_MIR_RVAL_REF:
+            break;
     }
 }
 
@@ -145,8 +147,29 @@ static void transfer_block(const VSS_MirFunction *fn,
             case VSS_MIR_STMT_ASSIGN: {
                 check_rvalue(fn, &st->as.assign.rvalue, states, diags, st->line, st->col, emit_diags);
                 VSS_MirLocalId dst = st->as.assign.dest.local;
-                if (dst < fn->local_count && st->as.assign.dest.proj_count == 0) {
-                    states[dst] = VSS_OWN_INIT;
+                if (dst < fn->local_count) {
+                    if (st->as.assign.dest.proj_count > 0) {
+                        VSS_OwnershipState ds = states[dst];
+                        const VSS_MirLocal *dloc = &fn->locals[dst];
+                        if (ds == VSS_OWN_MOVED) {
+                            if (emit_diags) {
+                                vss_type_diag_emit(diags, "E0301", st->line, st->col, NULL, NULL,
+                                                   "Use of moved value '%s'.", dloc->name);
+                            }
+                        } else if (ds == VSS_OWN_MAYBE_MOVED) {
+                            if (emit_diags) {
+                                vss_type_diag_emit(diags, "E0301", st->line, st->col, NULL, NULL,
+                                                   "Use of possibly moved value '%s'.", dloc->name);
+                            }
+                        } else if (ds == VSS_OWN_UNINIT || ds == VSS_OWN_DROPPED) {
+                            if (emit_diags) {
+                                vss_type_diag_emit(diags, "E0302", st->line, st->col, NULL, NULL,
+                                                   "Use of uninitialized or dropped value '%s'.", dloc->name);
+                            }
+                        }
+                    } else {
+                        states[dst] = VSS_OWN_INIT;
+                    }
                 }
                 break;
             }

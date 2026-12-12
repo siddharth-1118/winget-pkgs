@@ -420,6 +420,20 @@ static void check_place_conflict(const VSS_MirFunction *fn,
                                  bool emit_diags) {
     if (!place || place->local >= fn->local_count) return;
     if (has_deref_proj(place)) {
+        /* 0. Verify the reference local itself is initialized and not moved/dropped. */
+        VSS_OwnershipState ref_own = st->own[place->local];
+        if (ref_own != VSS_OWN_INIT) {
+            if (emit_diags) {
+                const char *code = (ref_own == VSS_OWN_UNINIT || ref_own == VSS_OWN_DROPPED) ? "E0302" : "E0301";
+                const char *msg = (ref_own == VSS_OWN_MOVED)
+                                      ? "Use of moved reference '%s'."
+                                      : (ref_own == VSS_OWN_MAYBE_MOVED
+                                             ? "Use of possibly moved reference '%s'."
+                                             : "Use of uninitialized or dropped reference '%s'.");
+                vss_type_diag_emit(diags, code, line, col, NULL, NULL, msg, fn->locals[place->local].name);
+            }
+            return;
+        }
         /* 1. Verify deref write is not through an immutable view reference. */
         if (is_write_or_move) {
             const uint64_t *pmask = &st->loan_prov[place->local * st->loan_words];
@@ -638,13 +652,18 @@ static void transfer_borrow_block(const VSS_MirFunction *fn,
                         if (lid >= 0 && (size_t)lid < loan_count) {
                             bs_set(st->active_loans, (size_t)lid);
                             if (dst->local < fn->local_count) {
-                                bs_zero(&st->loan_prov[dst->local * lw], lw);
-                                bs_zero(&st->param_prov[dst->local * pw], pw);
+                                if (dst->proj_count == 0) {
+                                    bs_zero(&st->loan_prov[dst->local * lw], lw);
+                                    bs_zero(&st->param_prov[dst->local * pw], pw);
+                                }
                                 bs_set(&st->loan_prov[dst->local * lw], (size_t)lid);
                                 if (has_deref_proj(bp)) {
                                     bs_or(&st->loan_prov[dst->local * lw], &st->loan_prov[bp->local * lw], lw);
                                     bs_or(&st->param_prov[dst->local * pw], &st->param_prov[bp->local * pw], pw);
                                     bs_or(st->active_loans, &st->loan_prov[dst->local * lw], lw);
+                                }
+                                if (dst->proj_count > 0) {
+                                    check_scope_escape_for_dst(fn, loans, loan_count, st, dst->local, diags, s->line, s->col, emit_diags);
                                 }
                             }
                         }
@@ -690,10 +709,12 @@ static void transfer_borrow_block(const VSS_MirFunction *fn,
                         }
                         if (dst->proj_count == 0) {
                             st->own[dst->local] = VSS_OWN_INIT;
-                            /* Propagate reference provenance across USE, STRUCT_INIT, TUPLE, ARRAY, OPTION_SOME */
+                        }
+                        /* Propagate reference provenance across USE, STRUCT_INIT, TUPLE, ARRAY, OPTION_SOME */
+                        {
                             uint64_t *dl = &st->loan_prov[dst->local * lw];
                             uint64_t *dp = &st->param_prov[dst->local * pw];
-                            /* Copy from source before clearing in case dst == src */
+                            /* Copy from source before updating in case dst == src */
                             uint64_t *tmp_l = (uint64_t *)calloc(lw, sizeof(uint64_t));
                             uint64_t *tmp_p = (uint64_t *)calloc(pw, sizeof(uint64_t));
 
@@ -711,8 +732,13 @@ static void transfer_borrow_block(const VSS_MirFunction *fn,
                                 accumulate_operand_prov(fn, st, &rv->as.option_some.inner, tmp_l, tmp_p);
                             }
 
-                            bs_copy(dl, tmp_l, lw);
-                            bs_copy(dp, tmp_p, pw);
+                            if (dst->proj_count == 0) {
+                                bs_copy(dl, tmp_l, lw);
+                                bs_copy(dp, tmp_p, pw);
+                            } else {
+                                bs_or(dl, tmp_l, lw);
+                                bs_or(dp, tmp_p, pw);
+                            }
                             free(tmp_l);
                             free(tmp_p);
 
