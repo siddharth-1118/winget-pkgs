@@ -508,7 +508,19 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
                                         ? expr->as.field_access.field->as.string
                                         : "";
                 VSS_MirPlace p = base.as.place;
-                VSS_SysType *bt = mb->fn->locals[p.local].type;
+                VSS_SysType *bt = (p.local < mb->fn->local_count) ? mb->fn->locals[p.local].type : NULL;
+                for (size_t pi = 0; pi < p.proj_count && bt; pi++) {
+                    const VSS_MirProjection *pr = &p.projections[pi];
+                    if (pr->kind == VSS_MIR_PROJ_DEREF) {
+                        bt = (bt->kind == VSS_SYS_TYPE_REF) ? bt->as.ref.inner : NULL;
+                    } else if (pr->kind == VSS_MIR_PROJ_FIELD) {
+                        bt = pr->as.field.name ? vss_sys_type_shape_field(&mb->tc->arena, bt, pr->as.field.name) : NULL;
+                    } else if (pr->kind == VSS_MIR_PROJ_INDEX) {
+                        if (bt->kind == VSS_SYS_TYPE_ARRAY) bt = bt->as.array.elem;
+                        else if (bt->kind == VSS_SYS_TYPE_SLICE) bt = bt->as.slice.elem;
+                        else bt = NULL;
+                    }
+                }
                 if (bt && bt->kind == VSS_SYS_TYPE_REF) {
                     vss_mir_place_add_deref(&p);
                     bt = bt->as.ref.inner;

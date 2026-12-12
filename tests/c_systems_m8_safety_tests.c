@@ -304,10 +304,138 @@ static void test_m8_bounds_type_and_pipeline_safety(void) {
     printf("[PASS] M8 Bounds, Type & Pipeline Safety: E0215 OOB/neg, E0204 casts, E0210/E0212, E0400 CFG\n");
 }
 
+static void test_m8_phase7_and_adversarial_edge_cases(void) {
+    /* 1. Mutating through valid edit ref & reading Copy through view/edit -> PASS */
+    expect_pass(
+        "profile systems\n"
+        "make s: Text = \"hello\"\n"
+        "make r: edit Text = edit s\n"
+        "*r = \"world\"\n"
+        "say *r\n");
+
+    /* 2. Moving owned value & reinitialization after permitted move -> PASS */
+    expect_pass(
+        "profile systems\n"
+        "make s: Text = \"first\"\n"
+        "make t: Text = s\n"
+        "s = \"second\"\n"
+        "say t\n"
+        "say s\n");
+
+    /* 3. Moving non-Copy field from borrowed edit object (r.label and (*r).label) -> E0316 */
+    expect_fail_code(
+        "profile systems\n"
+        "shape Box\n"
+        "    field label: Text\n"
+        "finish\n"
+        "make b: Box = Box { label: \"hi\" }\n"
+        "make r: edit Box = edit b\n"
+        "make t: Text = r.label\n",
+        "E0316");
+
+    expect_fail_code(
+        "profile systems\n"
+        "shape Box\n"
+        "    field label: Text\n"
+        "finish\n"
+        "make b: Box = Box { label: \"hi\" }\n"
+        "make r: edit Box = edit b\n"
+        "make t: Text = (*r).label\n",
+        "E0316");
+
+    /* 4. Moving non-Copy field from borrowed view object -> E0312 */
+    expect_fail_code(
+        "profile systems\n"
+        "shape Box\n"
+        "    field label: Text\n"
+        "finish\n"
+        "make b: Box = Box { label: \"hi\" }\n"
+        "make r: view Box = view b\n"
+        "make t: Text = r.label\n",
+        "E0312");
+
+    /* 5. Nested reference dereference move-out -> E0316 */
+    expect_fail_code(
+        "profile systems\n"
+        "make s: Text = \"nested\"\n"
+        "make r: edit Text = edit s\n"
+        "make rr: edit edit Text = edit r\n"
+        "make t: Text = **rr\n",
+        "E0316");
+
+    /* 6. Invalid ownership transfer through function call (double move) -> E0301 */
+    expect_fail_code(
+        "profile systems\n"
+        "task consume(v: Text)\n"
+        "    say v\n"
+        "finish\n"
+        "make s: Text = \"once\"\n"
+        "consume(s)\n"
+        "consume(s)\n",
+        "E0301");
+
+    /* 7. Move while borrowed -> E0314 */
+    expect_fail_code(
+        "profile systems\n"
+        "make s: Text = \"pinned\"\n"
+        "make r: view Text = view s\n"
+        "make t: Text = s\n"
+        "say *r\n",
+        "E0314");
+
+    /* 8. Mutable aliasing -> E0311 */
+    expect_fail_code(
+        "profile systems\n"
+        "make x: i64 = 10\n"
+        "make r1: edit i64 = edit x\n"
+        "make r2: edit i64 = edit x\n"
+        "*r1 = 20\n"
+        "*r2 = 30\n",
+        "E0311");
+
+    /* 9. Nested scopes, early return, loop leave/skip cleanup -> PASS */
+    expect_pass(
+        "profile systems\n"
+        "task check_loop(flag: Bool) -> i64\n"
+        "    make i: i64 = 0\n"
+        "    during i below 5\n"
+        "        make msg: Text = \"iter\"\n"
+        "        i = i + 1\n"
+        "        when i same_as 2\n"
+        "            skip\n"
+        "        finish\n"
+        "        when flag and i same_as 4\n"
+        "            leave\n"
+        "        finish\n"
+        "        say msg\n"
+        "    finish\n"
+        "    when flag\n"
+        "        send 1\n"
+        "    finish\n"
+        "    send 0\n"
+        "finish\n");
+
+    /* 10. Loop leave after move followed by use outside loop -> E0301 */
+    expect_fail_code(
+        "profile systems\n"
+        "make s: Text = \"loop_own\"\n"
+        "make i: i64 = 0\n"
+        "during i below 3\n"
+        "    make moved: Text = s\n"
+        "    say moved\n"
+        "    leave\n"
+        "finish\n"
+        "say s\n",
+        "E0301");
+
+    printf("[PASS] M8 Phase 7 & Adversarial Edge Cases: edit field move, nested deref, call double-move, aliasing, loop leave/skip\n");
+}
+
 int main(void) {
     test_m8_ownership_and_drop_safety();
     test_m8_reference_and_move_out_safety();
     test_m8_bounds_type_and_pipeline_safety();
+    test_m8_phase7_and_adversarial_edge_cases();
     printf("\nAll M8 Memory Safety Verification tests PASSED.\n");
     return 0;
 }
