@@ -22,6 +22,7 @@
 #include "systems/mir_builder.h"
 #include "systems/ownership.h"
 #include "systems/borrow.h"
+#include "systems/backend.h"
 #include "lexer.h"
 #include "parser.h"
 #include "compiler.h"
@@ -2388,6 +2389,126 @@ int vss_run_cli(int argc, char **argv) {
                         vss_type_diag_print_all(&tc.diags);
                         exit_code = 1;
                     }
+                }
+                vss_mir_program_free(&mir_prog);
+            }
+            vss_sys_checker_free(&tc);
+        }
+        vss_block_free(ast);
+        free(source);
+        vss_current_source = NULL;
+        return exit_code;
+    }
+
+    if (strcmp(cmd, "target-info") == 0) {
+        VSS_TargetConfig host;
+        vss_backend_detect_host_target(&host);
+        printf("VSS Native Backend Target Info\n");
+        printf("  Host triple:   %s\n", host.triple);
+        printf("  Pointer width: %u-bit\n", (unsigned)(host.pointer_size * 8));
+        printf("  Cranelift:     %s\n", vss_backend_cranelift_version());
+        return 0;
+    }
+
+    if (strcmp(cmd, "compile-native") == 0) {
+        const char *file_arg = NULL;
+        const char *out_arg = NULL;
+        const char *target_arg = "host";
+        const char *backend_arg = "cranelift";
+        bool verbose = false;
+        bool force = false;
+
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                out_arg = argv[++i];
+            } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+                target_arg = argv[++i];
+            } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+                backend_arg = argv[++i];
+            } else if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0) {
+                verbose = true;
+            } else if (strcmp(argv[i], "--force") == 0) {
+                force = true;
+            } else if (argv[i][0] == '-') {
+                fprintf(stderr, "\033[1;31mError:\033[0m Unknown flag '%s'. Usage: vss compile-native <file.vss> [-o <out.obj>] [--target <triple>] [--backend cranelift] [--verbose] [--force]\n", argv[i]);
+                return 1;
+            } else {
+                file_arg = argv[i];
+            }
+        }
+
+        if (!file_arg) {
+            fprintf(stderr, "\033[1;31mError:\033[0m Missing file argument. Usage: vss compile-native <file.vss> [-o <out.obj>] [--target <triple>] [--backend cranelift] [--verbose] [--force]\n");
+            return 1;
+        }
+
+        char target_path[1024];
+        if (!resolve_vss_target(file_arg, target_path, sizeof(target_path))) {
+            fprintf(stderr, "\033[1;31mError:\033[0m File not found: '%s'\n", file_arg);
+            return 1;
+        }
+
+        char default_out[1024];
+        if (!out_arg) {
+            snprintf(default_out, sizeof(default_out), "%s", target_path);
+            char *dot = strrchr(default_out, '.');
+            if (dot) *dot = '\0';
+#ifdef _WIN32
+            strncat(default_out, ".obj", sizeof(default_out) - strlen(default_out) - 1);
+#else
+            strncat(default_out, ".o", sizeof(default_out) - strlen(default_out) - 1);
+#endif
+            out_arg = default_out;
+        }
+
+        char *source = read_file_text(target_path);
+        if (!source) {
+            fprintf(stderr, "\033[1;31mError:\033[0m Could not read file '%s'\n", target_path);
+            return 1;
+        }
+        vss_current_source = source;
+        VSS_Lexer lexer;
+        vss_lexer_init(&lexer, source);
+        VSS_Parser parser;
+        vss_parser_init(&parser, &lexer);
+        VSS_Block ast = vss_parse_program(&parser);
+
+        int exit_code = 0;
+        if (parser.had_error) {
+            exit_code = 1;
+        } else {
+            VSS_SysTypeChecker tc;
+            vss_sys_checker_init(&tc, source);
+            VSS_BackendCompileOptions opts;
+            memset(&opts, 0, sizeof(opts));
+            opts.backend_name = backend_arg;
+            opts.output_path = out_arg;
+            opts.verbose = verbose;
+            opts.overwrite = force;
+
+            if (!vss_backend_parse_target(target_arg, &opts.target, &tc.diags)) {
+                vss_type_diag_print_all(&tc.diags);
+                exit_code = 1;
+            } else if (!vss_sys_check_program(&tc, ast)) {
+                vss_type_diag_print_all(&tc.diags);
+                exit_code = 1;
+            } else {
+                VSS_MirProgram mir_prog;
+                if (!vss_mir_lower_program(&tc, ast, &mir_prog)) {
+                    vss_type_diag_print_all(&tc.diags);
+                    exit_code = 1;
+                } else if (!vss_ownership_analyze_program(&mir_prog, &tc.diags)) {
+                    vss_type_diag_print_all(&tc.diags);
+                    exit_code = 1;
+                } else if (!vss_borrow_check_program(&mir_prog, &tc.diags)) {
+                    vss_type_diag_print_all(&tc.diags);
+                    exit_code = 1;
+                } else if (!vss_backend_compile_program(&mir_prog, &tc, &opts)) {
+                    vss_type_diag_print_all(&tc.diags);
+                    exit_code = 1;
+                } else if (verbose) {
+                    printf("Emitted native object '%s' for target '%s' via '%s'\n",
+                           out_arg, opts.target.triple, backend_arg);
                 }
                 vss_mir_program_free(&mir_prog);
             }

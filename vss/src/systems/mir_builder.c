@@ -198,6 +198,10 @@ static VSS_SysType *expr_type(MirBuilder *mb, VSS_Expr *expr) {
             }
             return expr_type(mb, expr->as.binary.left);
         }
+        case VSS_EXPR_CALL: {
+            VSS_SysType *ct = expr_type(mb, expr->as.call.callee);
+            return (ct && ct->kind == VSS_SYS_TYPE_FN && ct->as.fn.ret) ? ct->as.fn.ret : mb->tc->arena.t_i64;
+        }
         default:
             return mb->tc->arena.t_i64;
     }
