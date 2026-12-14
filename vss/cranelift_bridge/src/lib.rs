@@ -834,10 +834,16 @@ pub extern "C" fn vss_cl_compile_function(
                                         idx_val = builder.ins().ireduce(ptr_type, idx_val);
                                     }
                                 }
-                                let arr_len = st.rvalue.aux_u64_2 as i64;
+                                let arr_len = i64::try_from(st.rvalue.aux_u64_2)
+                                    .map_err(|_| "INDEX_ADDR array length exceeds i64::MAX".to_string())?;
+                                let stride_i64 = i64::try_from(st.rvalue.aux_u64)
+                                    .map_err(|_| "INDEX_ADDR stride exceeds i64::MAX".to_string())?;
+                                if st.rvalue.aux_u64.checked_mul(st.rvalue.aux_u64_2).is_none() {
+                                    return Err("INDEX_ADDR total array size overflow".to_string());
+                                }
                                 let oob = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, idx_val, arr_len);
                                 builder.ins().trapnz(oob, TrapCode::HEAP_OUT_OF_BOUNDS);
-                                let stride_val = builder.ins().iconst(ptr_type, st.rvalue.aux_u64 as i64);
+                                let stride_val = builder.ins().iconst(ptr_type, stride_i64);
                                 let byte_off = builder.ins().imul(idx_val, stride_val);
                                 Some(builder.ins().iadd(base_ptr, byte_off))
                             }
@@ -848,7 +854,9 @@ pub extern "C" fn vss_cl_compile_function(
                                 if st.rvalue.aux_u64 == 0 {
                                     Some(base_ptr)
                                 } else {
-                                    Some(builder.ins().iadd_imm(base_ptr, st.rvalue.aux_u64 as i64))
+                                    let off_i64 = i64::try_from(st.rvalue.aux_u64)
+                                        .map_err(|_| "ADDR_OFFSET offset exceeds i64::MAX".to_string())?;
+                                    Some(builder.ins().iadd_imm(base_ptr, off_i64))
                                 }
                             }
                             other => return Err(format!("unsupported rvalue kind {other}")),

@@ -6,7 +6,10 @@
 size_t vss_layout_align_up(size_t val, size_t align) {
     if (align <= 1) return val;
     size_t rem = val % align;
-    return rem == 0 ? val : (val + (align - rem));
+    if (rem == 0) return val;
+    size_t pad = align - rem;
+    if (val > SIZE_MAX - pad) return SIZE_MAX;
+    return val + pad;
 }
 
 static bool is_option_type(const VSS_SysType *t) {
@@ -103,7 +106,15 @@ bool vss_layout_compute(const VSS_TargetConfig *target,
         case VSS_SYS_TYPE_ARRAY: {
             VSS_TypeLayout elem;
             if (!vss_layout_compute(target, ty->as.array.elem, &elem)) return false;
+            if (elem.align > 1 && elem.size > SIZE_MAX - elem.align) {
+                vss_layout_free(&elem);
+                return false;
+            }
             size_t stride = vss_layout_align_up(elem.size, elem.align);
+            if (ty->as.array.len > 0 && stride > SIZE_MAX / ty->as.array.len) {
+                vss_layout_free(&elem);
+                return false;
+            }
             out->align = elem.align ? elem.align : 1;
             out->stride = stride;
             out->size = stride * ty->as.array.len;

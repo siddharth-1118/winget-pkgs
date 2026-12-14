@@ -10,16 +10,19 @@ typedef struct {
     uint64_t cap;
 } VssNativeText;
 
-void __vss_text_from_literal(const char *lit, uint64_t len, VssNativeText *out) {
-    if (!out) return;
+uint8_t __vss_rt_has_error(void) { return 0; }
+
+uint8_t __vss_text_from_literal(const char *lit, uint64_t len, VssNativeText *out) {
+    if (!out) return 0;
     size_t alloc_sz = (size_t)len + 1;
     uint8_t *buf = (uint8_t *)malloc(alloc_sz);
-    if (!buf) exit(1);
+    if (!buf) return 0;
     if (lit && len > 0) memcpy(buf, lit, (size_t)len);
     buf[len] = '\0';
     out->ptr = buf;
     out->len = len;
     out->cap = (uint64_t)alloc_sz;
+    return 1;
 }
 
 void __vss_text_drop(VssNativeText *t) {

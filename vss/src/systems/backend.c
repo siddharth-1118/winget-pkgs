@@ -96,6 +96,8 @@ typedef struct {
     bool declared_say_text;
     bool declared_text_from_lit;
     bool declared_text_drop;
+    bool declared_rt_has_error;
+    bool module_uses_text;
 } CraneliftBackendCtx;
 
 static void emit_bridge_err(VSS_TypeDiagList *diags, const char *code, int line, int col, char *err) {
@@ -164,12 +166,16 @@ static bool ensure_say_helper(CraneliftBackendCtx *ctx,
 
 static bool ensure_text_from_lit(CraneliftBackendCtx *ctx, VSS_TypeDiagList *diags, int line, int col) {
     uint32_t ptys[3] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_U64, VSS_CL_TYPE_PTR };
-    return ensure_ext_fn(ctx, &ctx->declared_text_from_lit, "__vss_text_from_literal", ptys, 3, VSS_CL_TYPE_UNIT, diags, line, col);
+    return ensure_ext_fn(ctx, &ctx->declared_text_from_lit, "__vss_text_from_literal", ptys, 3, VSS_CL_TYPE_BOOL, diags, line, col);
 }
 
 static bool ensure_text_drop(CraneliftBackendCtx *ctx, VSS_TypeDiagList *diags, int line, int col) {
     uint32_t p = VSS_CL_TYPE_PTR;
     return ensure_ext_fn(ctx, &ctx->declared_text_drop, "__vss_text_drop", &p, 1, VSS_CL_TYPE_UNIT, diags, line, col);
+}
+
+static bool ensure_rt_has_error(CraneliftBackendCtx *ctx, VSS_TypeDiagList *diags, int line, int col) {
+    return ensure_ext_fn(ctx, &ctx->declared_rt_has_error, "__vss_rt_has_error", NULL, 0, VSS_CL_TYPE_BOOL, diags, line, col);
 }
 
 /* ---- Dynamic M10 Function Builder ---- */
@@ -200,6 +206,8 @@ typedef struct {
     uint32_t *mir_to_cl_bb;
     uint32_t sret_cl_local;
     bool has_sret;
+    uint32_t err_bb;
+    bool has_err_bb;
 
     char **str_syms;
     size_t str_sym_count;
@@ -293,18 +301,41 @@ static const char *m10_intern_str(M10FnBuilder *b, const char *s, size_t *out_le
     return dup;
 }
 
+static void m10_emit_zero_local(M10FnBuilder *b, uint32_t cl_local, bool is_slot, size_t size, int line, int col) {
+    if (size == 0) return;
+    VssClStmt zr;
+    memset(&zr, 0, sizeof(zr));
+    zr.kind = VSS_CL_STMT_MEM_ZERO;
+    zr.dest_local = cl_local;
+    zr.line = line; zr.col = col;
+    zr.rvalue.target_ty = is_slot ? 1 : 0;
+    zr.rvalue.aux_u64 = size;
+    zr.rvalue.aux_u64_2 = 0;
+    m10_emit_stmt(b, zr);
+}
+
+static uint32_t m10_get_err_bb(M10FnBuilder *b) {
+    if (!b->has_err_bb) {
+        uint32_t saved_bb = b->curr_bb;
+        b->err_bb = m10_new_block(b);
+        b->has_err_bb = true;
+        b->curr_bb = saved_bb;
+    }
+    return b->err_bb;
+}
+
 static uint32_t m10_materialize_text_lit(M10FnBuilder *b, const char *s, int line, int col) {
     if (!ensure_text_from_lit(b->bctx, b->diags, line, col)) return UINT32_MAX;
     size_t len = 0;
     const char *sym = m10_intern_str(b, s, &len);
     if (!sym) return UINT32_MAX;
 
-    VSS_TypeLayout tl;
-    vss_layout_compute(&b->bctx->target, b->mir_fn->locals[0].type ? b->mir_fn->locals[0].type : NULL, &tl);
-    vss_layout_free(&tl);
     /* Text layout: ptr_size + 16, align 8 */
     size_t psz = b->bctx->target.pointer_size ? b->bctx->target.pointer_size : 8;
     uint32_t tmp = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 1, (uint32_t)(psz + 16), 8);
+    m10_emit_zero_local(b, tmp, true, psz + 16, line, col);
+    uint32_t ok_bool = m10_add_local(b, VSS_CL_TYPE_BOOL, 0, 0, 0, 0);
+    uint32_t cont_bb = m10_new_block(b);
 
     VssClOperand *args = m10_alloc_args(b, 3);
     args[0].kind = VSS_CL_OP_DATA_ADDR;
@@ -317,7 +348,20 @@ static uint32_t m10_materialize_text_lit(M10FnBuilder *b, const char *s, int lin
     args[2].ty = VSS_CL_TYPE_PTR;
     args[2].local = tmp;
 
-    m10_emit_call(b, "__vss_text_from_literal", args, 3, false, 0, line, col);
+    m10_emit_call(b, "__vss_text_from_literal", args, 3, true, ok_bool, line, col);
+    /* Rewire m10_emit_call's cont_bb to chk_bb so we can check ok_bool -> cont_bb / err_bb */
+    /* Wait: m10_emit_call already set cur->term.target_bb = new_bb and b->curr_bb = new_bb! */
+    /* Let's check ok_bool in b->curr_bb and switch to cont_bb / err_bb */
+    M10Block *chk = &b->blocks[b->curr_bb];
+    chk->term.kind = VSS_CL_TERM_SWITCH_BOOL;
+    chk->term.line = line; chk->term.col = col;
+    chk->term.cond_or_ret.kind = VSS_CL_OP_COPY_LOCAL;
+    chk->term.cond_or_ret.ty = VSS_CL_TYPE_BOOL;
+    chk->term.cond_or_ret.local = ok_bool;
+    chk->term.target_bb = cont_bb;
+    chk->term.false_bb = m10_get_err_bb(b);
+    chk->terminated = true;
+    b->curr_bb = cont_bb;
     return tmp;
 }
 
@@ -500,7 +544,8 @@ static bool m10_emit_drop_at_ptr(M10FnBuilder *b,
     if (ty->kind == VSS_SYS_TYPE_ARRAY) {
         VSS_TypeLayout lay;
         if (!vss_layout_compute(&b->bctx->target, ty, &lay)) return false;
-        for (size_t i = 0; i < ty->as.array.len; i++) {
+        for (size_t idx = ty->as.array.len; idx > 0; idx--) {
+            size_t i = idx - 1;
             uint32_t ep = ptr_local;
             if (i > 0) {
                 ep = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
@@ -534,7 +579,8 @@ static bool m10_emit_drop_at_ptr(M10FnBuilder *b,
         VSS_TypeLayout lay;
         if (!vss_layout_compute(&b->bctx->target, ty, &lay)) return false;
         size_t cnt = (ty->kind == VSS_SYS_TYPE_TUPLE) ? ty->as.tuple.count : ty->as.shape.field_count;
-        for (size_t i = 0; i < cnt; i++) {
+        for (size_t idx = cnt; idx > 0; idx--) {
+            size_t i = idx - 1;
             const VSS_SysType *ft = (ty->kind == VSS_SYS_TYPE_TUPLE) ? ty->as.tuple.elems[i] : ty->as.shape.fields[i].type;
             if (!vss_layout_type_needs_drop(ft)) continue;
             uint32_t fp = ptr_local;
@@ -927,7 +973,10 @@ static bool cl_backend_compile_function(void *raw_ctx,
                 cp.rvalue.lhs.local = p_ptr;
                 m10_emit_stmt(&b, cp);
             } else {
-                b.mir_to_cl_local[i] = m10_add_local(&b, VSS_CL_TYPE_PTR, 0, 1, (uint32_t)lay.size, (uint32_t)lay.align);
+                uint32_t slot_loc = m10_add_local(&b, VSS_CL_TYPE_PTR, 0, 1, (uint32_t)lay.size, (uint32_t)lay.align);
+                b.mir_to_cl_local[i] = slot_loc;
+                b.curr_bb = b.mir_to_cl_bb[fn->entry_bb];
+                m10_emit_zero_local(&b, slot_loc, true, lay.size, fn->locals[i].decl_line, fn->locals[i].decl_col);
             }
             vss_layout_free(&lay);
         } else {
@@ -1256,10 +1305,24 @@ static bool cl_backend_compile_function(void *raw_ctx,
                         }
                     }
                 }
-                cur = &b.blocks[b.curr_bb];
-                cur->term.kind = VSS_CL_TERM_GOTO;
-                cur->term.target_bb = b.mir_to_cl_bb[t->as.call.next_bb];
-                cur->terminated = true;
+                if (bctx->module_uses_text && ensure_rt_has_error(bctx, diags, t->line, t->col)) {
+                    uint32_t err_flag = m10_add_local(&b, VSS_CL_TYPE_BOOL, 0, 0, 0, 0);
+                    m10_emit_call(&b, "__vss_rt_has_error", NULL, 0, true, err_flag, t->line, t->col);
+                    cur = &b.blocks[b.curr_bb];
+                    cur->term.kind = VSS_CL_TERM_SWITCH_BOOL;
+                    cur->term.line = t->line; cur->term.col = t->col;
+                    cur->term.cond_or_ret.kind = VSS_CL_OP_COPY_LOCAL;
+                    cur->term.cond_or_ret.ty = VSS_CL_TYPE_BOOL;
+                    cur->term.cond_or_ret.local = err_flag;
+                    cur->term.target_bb = m10_get_err_bb(&b);
+                    cur->term.false_bb = b.mir_to_cl_bb[t->as.call.next_bb];
+                    cur->terminated = true;
+                } else {
+                    cur = &b.blocks[b.curr_bb];
+                    cur->term.kind = VSS_CL_TERM_GOTO;
+                    cur->term.target_bb = b.mir_to_cl_bb[t->as.call.next_bb];
+                    cur->terminated = true;
+                }
                 break;
             }
 
@@ -1317,6 +1380,64 @@ static bool cl_backend_compile_function(void *raw_ctx,
                 ok = false;
                 break;
         }
+    }
+
+    if (ok && b.has_err_bb) {
+        b.curr_bb = b.err_bb;
+        for (size_t idx = fn->local_count; idx > 0 && ok; idx--) {
+            size_t li = idx - 1;
+            const VSS_SysType *lt = fn->locals[li].type;
+            if (!vss_layout_type_needs_drop(lt)) continue;
+            uint32_t dptr = m10_add_local(&b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+            VssClStmt addr_st;
+            memset(&addr_st, 0, sizeof(addr_st));
+            addr_st.kind = VSS_CL_STMT_ASSIGN;
+            addr_st.dest_local = dptr;
+            addr_st.rvalue.kind = VSS_CL_RVAL_USE;
+            addr_st.rvalue.lhs.kind = VSS_CL_OP_LOCAL_ADDR;
+            addr_st.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+            addr_st.rvalue.lhs.local = b.mir_to_cl_local[li];
+            m10_emit_stmt(&b, addr_st);
+            if (!m10_emit_drop_at_ptr(&b, dptr, lt, fn->line, fn->col)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && b.has_sret && fn->return_type) {
+            VSS_TypeLayout sl;
+            if (vss_layout_compute(&bctx->target, fn->return_type, &sl)) {
+                m10_emit_zero_local(&b, b.sret_cl_local, false, sl.size, fn->line, fn->col);
+                vss_layout_free(&sl);
+            }
+        }
+        M10Block *eb = &b.blocks[b.curr_bb];
+        eb->term.kind = VSS_CL_TERM_RETURN;
+        eb->term.line = fn->line; eb->term.col = fn->col;
+        if (b.has_sret || !fn->return_type || fn->return_type->kind == VSS_SYS_TYPE_UNIT) {
+            eb->term.has_dest = 0;
+        } else {
+            VssClType rct = VSS_CL_TYPE_UNIT;
+            map_abi_type(fn->return_type, &rct);
+            if (rct == VSS_CL_TYPE_UNIT) {
+                eb->term.has_dest = 0;
+            } else if (rct == VSS_CL_TYPE_BOOL) {
+                eb->term.has_dest = 1;
+                eb->term.cond_or_ret.kind = VSS_CL_OP_CONST_BOOL;
+                eb->term.cond_or_ret.ty = VSS_CL_TYPE_BOOL;
+                eb->term.cond_or_ret.bool_val = 0;
+            } else if (rct == VSS_CL_TYPE_F32 || rct == VSS_CL_TYPE_F64) {
+                eb->term.has_dest = 1;
+                eb->term.cond_or_ret.kind = VSS_CL_OP_CONST_FLOAT;
+                eb->term.cond_or_ret.ty = rct;
+                eb->term.cond_or_ret.float_val = 0.0;
+            } else {
+                eb->term.has_dest = 1;
+                eb->term.cond_or_ret.kind = VSS_CL_OP_CONST_INT;
+                eb->term.cond_or_ret.ty = rct;
+                eb->term.cond_or_ret.int_val = 0;
+            }
+        }
+        eb->terminated = true;
     }
 
     if (ok) {
@@ -1500,6 +1621,19 @@ bool vss_backend_compile_program(const VSS_MirProgram *prog,
     void *ctx = NULL;
     if (!be->init(&opts->target, "vss_module", &ctx, &tc->diags)) {
         return false;
+    }
+
+    if (be == &g_cranelift_backend) {
+        CraneliftBackendCtx *cb = (CraneliftBackendCtx *)ctx;
+        for (size_t i = 0; i < prog->func_count && !cb->module_uses_text; i++) {
+            const VSS_MirFunction *fn = prog->functions[i];
+            for (size_t l = 0; l < fn->local_count; l++) {
+                if (vss_layout_type_needs_drop(fn->locals[l].type)) {
+                    cb->module_uses_text = true;
+                    break;
+                }
+            }
+        }
     }
 
     bool ok = true;

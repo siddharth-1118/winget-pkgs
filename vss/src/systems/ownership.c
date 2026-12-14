@@ -71,6 +71,13 @@ static void check_operand(const VSS_MirFunction *fn,
         /* Whole-local move invalidates ownership. */
         if (op->as.place.proj_count == 0) {
             states[lid] = VSS_OWN_MOVED;
+        } else if (loc->type && loc->type->kind != VSS_SYS_TYPE_REF) {
+            /* Partial moves out of owned aggregates are not supported by the ownership model. */
+            if (emit_diags) {
+                vss_type_diag_emit(diags, "E0304", line, col, NULL, NULL,
+                                   "Cannot move non-Copy value out of projected place '%s' (partial moves are unsupported).",
+                                   loc->name ? loc->name : "_");
+            }
         }
     }
 }
