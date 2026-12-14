@@ -1022,7 +1022,15 @@ pub extern "C" fn vss_cl_compile_function(
                     let args_slice = unsafe { slice_from_raw(term.args, term.arg_count, "call args") }?;
                     let mut arg_vals = Vec::with_capacity(args_slice.len());
                     for a in args_slice {
-                        if let Some(av) = lower_operand(a, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)? {
+                        if a.kind == 8 {
+                            let fname = unsafe { cstr_to_str(a.data_sym) }?;
+                            let (fid, _) = ctx
+                                .funcs
+                                .get(fname)
+                                .ok_or_else(|| format!("FUNC_ADDR references undeclared function '{fname}'"))?;
+                            let fref = module.declare_func_in_func(*fid, builder.func);
+                            arg_vals.push(builder.ins().func_addr(ptr_type, fref));
+                        } else if let Some(av) = lower_operand(a, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)? {
                             arg_vals.push(av);
                         }
                     }

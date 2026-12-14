@@ -327,6 +327,12 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
         case VSS_EXPR_NAME: {
             VSS_MirLocalId id = lookup_var(mb, expr->as.name);
             if (id == VSS_MIR_INVALID_LOCAL) {
+                const VSS_SysSymbol *sym = vss_type_env_lookup(&mb->tc->env, expr->as.name);
+                if (sym && sym->kind == VSS_SYM_FN) {
+                    VSS_MirOperand op = vss_mir_op_const_text(&mb->tc->arena, expr->as.name);
+                    op.as.constant.type = sym->type;
+                    return op;
+                }
                 vss_type_diag_emit(&mb->tc->diags, "E0400", expr->line, expr->column, NULL, NULL,
                                    "MIR lowering: unresolved local '%s'.", expr->as.name);
                 mb->had_error = true;
@@ -497,13 +503,49 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
 
             const VSS_SysSymbol *sym = vss_type_env_lookup(&mb->tc->env, callee_name);
             VSS_SysType *fn_t = (sym && sym->type && sym->type->kind == VSS_SYS_TYPE_FN) ? sym->type : NULL;
-            VSS_SysType *ret_t = fn_t ? fn_t->as.fn.ret : mb->tc->arena.t_unit;
 
             size_t argc = expr->as.call.count;
             VSS_MirOperand *args = argc > 0 ? (VSS_MirOperand *)malloc(argc * sizeof(VSS_MirOperand)) : NULL;
             for (size_t i = 0; i < argc; i++) {
                 VSS_SysType *ph = (fn_t && i < fn_t->as.fn.param_count) ? fn_t->as.fn.params[i] : NULL;
                 args[i] = lower_expr(mb, expr->as.call.args[i], ph);
+            }
+
+            VSS_SysType *ret_t = fn_t ? fn_t->as.fn.ret : NULL;
+            if (!ret_t) {
+                VSS_SysType *a0t = (argc > 0) ? expr_type(mb, expr->as.call.args[0]) : NULL;
+                if (a0t && a0t->kind == VSS_SYS_TYPE_REF) a0t = a0t->as.ref.inner;
+                if (strcmp(callee_name, "shared_new") == 0 && a0t) {
+                    ret_t = vss_sys_type_shared(&mb->tc->arena, vss_sys_type_resolve_defaults(&mb->tc->arena, a0t));
+                } else if (strcmp(callee_name, "sync_shared_new") == 0 && a0t) {
+                    ret_t = vss_sys_type_sync_shared(&mb->tc->arena, vss_sys_type_resolve_defaults(&mb->tc->arena, a0t));
+                } else if (strcmp(callee_name, "sync_shared_clone") == 0 && a0t) {
+                    ret_t = a0t;
+                } else if (strcmp(callee_name, "sync_shared_inner") == 0 && a0t &&
+                           a0t->kind == VSS_SYS_TYPE_GENERIC_APP && a0t->as.generic_app.arg_count == 1) {
+                    ret_t = vss_sys_type_ref(&mb->tc->arena, a0t->as.generic_app.args[0], false);
+                } else if ((strcmp(callee_name, "sync_shared_get") == 0 ||
+                            strcmp(callee_name, "mutex_get") == 0 ||
+                            strcmp(callee_name, "mutex_add") == 0 ||
+                            strcmp(callee_name, "channel_recv") == 0 ||
+                            strcmp(callee_name, "thread_join") == 0) &&
+                           a0t && a0t->kind == VSS_SYS_TYPE_GENERIC_APP && a0t->as.generic_app.arg_count == 1) {
+                    ret_t = a0t->as.generic_app.args[0];
+                } else if (strcmp(callee_name, "mutex_new") == 0 && a0t) {
+                    ret_t = vss_sys_type_mutex(&mb->tc->arena, vss_sys_type_resolve_defaults(&mb->tc->arena, a0t));
+                } else if (strcmp(callee_name, "channel_new_i64") == 0) {
+                    ret_t = vss_sys_type_channel(&mb->tc->arena, mb->tc->arena.t_i64);
+                } else if (strcmp(callee_name, "channel_new_text") == 0) {
+                    ret_t = vss_sys_type_channel(&mb->tc->arena, mb->tc->arena.t_text);
+                } else if (strcmp(callee_name, "channel_send") == 0) {
+                    ret_t = mb->tc->arena.t_bool;
+                } else if (strcmp(callee_name, "thread_spawn") == 0 && a0t && a0t->kind == VSS_SYS_TYPE_FN) {
+                    ret_t = vss_sys_type_join_handle(&mb->tc->arena, a0t->as.fn.ret);
+                } else if (strcmp(callee_name, "mutex_set") == 0 || strcmp(callee_name, "channel_close") == 0) {
+                    ret_t = mb->tc->arena.t_unit;
+                } else {
+                    ret_t = hint_type ? hint_type : mb->tc->arena.t_unit;
+                }
             }
 
             VSS_MirLocalId dst = new_temp(mb, ret_t, expr->line, expr->column);

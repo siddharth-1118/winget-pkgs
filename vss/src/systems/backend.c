@@ -9,8 +9,26 @@
 
 /* ---- Type Mapping ---- */
 
+static bool is_concurrency_handle_type(const VSS_SysType *t, const char **out_name) {
+    if (!t || t->kind != VSS_SYS_TYPE_GENERIC_APP || !t->as.generic_app.base ||
+        t->as.generic_app.base->kind != VSS_SYS_TYPE_SHAPE ||
+        !t->as.generic_app.base->as.shape.name ||
+        t->as.generic_app.arg_count != 1) {
+        return false;
+    }
+    const char *nm = t->as.generic_app.base->as.shape.name;
+    if (strcmp(nm, "Shared") == 0 || strcmp(nm, "SyncShared") == 0 ||
+        strcmp(nm, "Mutex") == 0 || strcmp(nm, "Channel") == 0 ||
+        strcmp(nm, "JoinHandle") == 0) {
+        if (out_name) *out_name = nm;
+        return true;
+    }
+    return false;
+}
+
 static bool is_agg_type(const VSS_SysType *t) {
     if (!t) return false;
+    if (is_concurrency_handle_type(t, NULL)) return true;
     switch (t->kind) {
         case VSS_SYS_TYPE_TEXT:
         case VSS_SYS_TYPE_ARRAY:
@@ -98,6 +116,8 @@ typedef struct {
     bool declared_text_drop;
     bool declared_rt_has_error;
     bool module_uses_text;
+    uint32_t m11_mask;
+    uint32_t tramp_counter;
 } CraneliftBackendCtx;
 
 static void emit_bridge_err(VSS_TypeDiagList *diags, const char *code, int line, int col, char *err) {
@@ -176,6 +196,22 @@ static bool ensure_text_drop(CraneliftBackendCtx *ctx, VSS_TypeDiagList *diags, 
 
 static bool ensure_rt_has_error(CraneliftBackendCtx *ctx, VSS_TypeDiagList *diags, int line, int col) {
     return ensure_ext_fn(ctx, &ctx->declared_rt_has_error, "__vss_rt_has_error", NULL, 0, VSS_CL_TYPE_BOOL, diags, line, col);
+}
+
+static bool ensure_m11_fn(CraneliftBackendCtx *ctx,
+                          uint32_t bit,
+                          const char *sym,
+                          const uint32_t *ptys,
+                          size_t pcount,
+                          uint32_t rty,
+                          VSS_TypeDiagList *diags,
+                          int line,
+                          int col) {
+    if (ctx->m11_mask & (1u << bit)) return true;
+    bool dummy = false;
+    if (!ensure_ext_fn(ctx, &dummy, sym, ptys, pcount, rty, diags, line, col)) return false;
+    ctx->m11_mask |= (1u << bit);
+    return true;
 }
 
 /* ---- Dynamic M10 Function Builder ---- */
@@ -539,6 +575,27 @@ static bool m10_emit_drop_at_ptr(M10FnBuilder *b,
         args[0].local = ptr_local;
         m10_emit_call(b, "__vss_text_drop", args, 1, false, 0, line, col);
         return true;
+    }
+
+    const char *hname = NULL;
+    if (is_concurrency_handle_type(ty, &hname)) {
+        const char *dsym = NULL;
+        uint32_t bit = 0;
+        if (strcmp(hname, "Shared") == 0) { dsym = "__vss_shared_drop"; bit = 0; }
+        else if (strcmp(hname, "SyncShared") == 0) { dsym = "__vss_sync_shared_drop"; bit = 1; }
+        else if (strcmp(hname, "Mutex") == 0) { dsym = "__vss_mutex_drop"; bit = 2; }
+        else if (strcmp(hname, "Channel") == 0) { dsym = "__vss_channel_drop"; bit = 3; }
+        else if (strcmp(hname, "JoinHandle") == 0) { dsym = "__vss_join_handle_drop"; bit = 4; }
+        if (dsym) {
+            uint32_t p = VSS_CL_TYPE_PTR;
+            if (!ensure_m11_fn(b->bctx, bit, dsym, &p, 1, VSS_CL_TYPE_UNIT, b->diags, line, col)) return false;
+            VssClOperand *args = m10_alloc_args(b, 1);
+            args[0].kind = VSS_CL_OP_COPY_LOCAL;
+            args[0].ty = VSS_CL_TYPE_PTR;
+            args[0].local = ptr_local;
+            m10_emit_call(b, dsym, args, 1, false, 0, line, col);
+            return true;
+        }
     }
 
     if (ty->kind == VSS_SYS_TYPE_ARRAY) {
@@ -920,6 +977,593 @@ static bool cl_backend_declare_function(void *raw_ctx,
     return ok;
 }
 
+static const char *m11_drop_fn_for_type(CraneliftBackendCtx *ctx,
+                                           const VSS_SysType *ty,
+                                           VSS_TypeDiagList *diags,
+                                           int line,
+                                           int col,
+                                           bool *out_ok) {
+    *out_ok = true;
+    if (!ty || !vss_layout_type_needs_drop(ty)) return NULL;
+    if (ty->kind == VSS_SYS_TYPE_TEXT) {
+        if (!ensure_text_drop(ctx, diags, line, col)) { *out_ok = false; return NULL; }
+        return "__vss_text_drop";
+    }
+    const char *hn = NULL;
+    if (is_concurrency_handle_type(ty, &hn)) {
+        const char *dsym = NULL;
+        uint32_t bit = 0;
+        if (strcmp(hn, "Shared") == 0) { dsym = "__vss_shared_drop"; bit = 0; }
+        else if (strcmp(hn, "SyncShared") == 0) { dsym = "__vss_sync_shared_drop"; bit = 1; }
+        else if (strcmp(hn, "Mutex") == 0) { dsym = "__vss_mutex_drop"; bit = 2; }
+        else if (strcmp(hn, "Channel") == 0) { dsym = "__vss_channel_drop"; bit = 3; }
+        else if (strcmp(hn, "JoinHandle") == 0) { dsym = "__vss_join_handle_drop"; bit = 4; }
+        if (dsym) {
+            uint32_t p = VSS_CL_TYPE_PTR;
+            if (!ensure_m11_fn(ctx, bit, dsym, &p, 1, VSS_CL_TYPE_UNIT, diags, line, col)) {
+                *out_ok = false;
+                return NULL;
+            }
+            return dsym;
+        }
+    }
+    *out_ok = false;
+    vss_type_diag_emit(diags, "E0701", line, col, NULL, NULL,
+                       "Shared/SyncShared/Mutex inner type with custom nested drop is not yet supported in M11.");
+    return NULL;
+}
+
+static bool m11_operand_to_ptr(M10FnBuilder *b,
+                               const VSS_MirOperand *op,
+                               uint32_t *out_ptr_local,
+                               const VSS_SysType **out_sys_ty,
+                               size_t *out_size,
+                               int line,
+                               int col) {
+    VssClOperand cl_op;
+    const VSS_SysType *sys_ty = NULL;
+    if (!m10_lower_operand(b, op, &cl_op, &sys_ty, line, col)) return false;
+    VSS_TypeLayout lay;
+    if (!vss_layout_compute(&b->bctx->target, sys_ty, &lay)) return false;
+    if (out_sys_ty) *out_sys_ty = sys_ty;
+    if (out_size) *out_size = lay.size;
+
+    if (is_agg_type(sys_ty)) {
+        uint32_t p = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+        VssClStmt st;
+        memset(&st, 0, sizeof(st));
+        st.kind = VSS_CL_STMT_ASSIGN;
+        st.dest_local = p;
+        st.line = line; st.col = col;
+        st.rvalue.kind = VSS_CL_RVAL_USE;
+        st.rvalue.lhs = cl_op;
+        m10_emit_stmt(b, st);
+        *out_ptr_local = p;
+        vss_layout_free(&lay);
+        return true;
+    }
+
+    uint32_t slot = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 1, (uint32_t)(lay.size ? lay.size : 8), (uint32_t)(lay.align ? lay.align : 8));
+    VssClStmt ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.kind = VSS_CL_STMT_MEM_STORE;
+    ms.dest_local = slot;
+    ms.line = line; ms.col = col;
+    ms.rvalue.target_ty = 1;
+    ms.rvalue.aux_u64 = 0;
+    ms.rvalue.lhs = cl_op;
+    m10_emit_stmt(b, ms);
+
+    uint32_t p = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+    VssClStmt addr_st;
+    memset(&addr_st, 0, sizeof(addr_st));
+    addr_st.kind = VSS_CL_STMT_ASSIGN;
+    addr_st.dest_local = p;
+    addr_st.line = line; addr_st.col = col;
+    addr_st.rvalue.kind = VSS_CL_RVAL_USE;
+    addr_st.rvalue.lhs.kind = VSS_CL_OP_LOCAL_ADDR;
+    addr_st.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+    addr_st.rvalue.lhs.local = slot;
+    m10_emit_stmt(b, addr_st);
+    *out_ptr_local = p;
+    vss_layout_free(&lay);
+    return true;
+}
+
+static bool m11_load_handle_ptr(M10FnBuilder *b,
+                                const VSS_MirOperand *op,
+                                uint32_t *out_ptr_local,
+                                int line,
+                                int col) {
+    VssClOperand cl_op;
+    const VSS_SysType *sys_ty = NULL;
+    if (!m10_lower_operand(b, op, &cl_op, &sys_ty, line, col)) return false;
+    uint32_t addr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+    VssClStmt as;
+    memset(&as, 0, sizeof(as));
+    as.kind = VSS_CL_STMT_ASSIGN;
+    as.dest_local = addr;
+    as.line = line; as.col = col;
+    as.rvalue.kind = VSS_CL_RVAL_USE;
+    as.rvalue.lhs = cl_op;
+    m10_emit_stmt(b, as);
+
+    uint32_t ptr_val = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+    VssClStmt ld;
+    memset(&ld, 0, sizeof(ld));
+    ld.kind = VSS_CL_STMT_ASSIGN;
+    ld.dest_local = ptr_val;
+    ld.line = line; ld.col = col;
+    ld.rvalue.kind = VSS_CL_RVAL_MEM_LOAD;
+    ld.rvalue.target_ty = VSS_CL_TYPE_PTR;
+    ld.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+    ld.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+    ld.rvalue.lhs.local = addr;
+    m10_emit_stmt(b, ld);
+    *out_ptr_local = ptr_val;
+    return true;
+}
+
+static void m11_store_ptr_to_dest_slot(M10FnBuilder *b, uint32_t dest_mir_local, uint32_t ptr_val, int line, int col) {
+    VssClStmt ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.kind = VSS_CL_STMT_MEM_STORE;
+    ms.dest_local = b->mir_to_cl_local[dest_mir_local];
+    ms.line = line; ms.col = col;
+    ms.rvalue.target_ty = 1;
+    ms.rvalue.aux_u64 = 0;
+    ms.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+    ms.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+    ms.rvalue.lhs.local = ptr_val;
+    m10_emit_stmt(b, ms);
+}
+
+static void m11_finish_call_bb(M10FnBuilder *b, const VSS_MirTerminator *t, bool check_err) {
+    if (check_err && ensure_rt_has_error(b->bctx, b->diags, t->line, t->col)) {
+        uint32_t err_flag = m10_add_local(b, VSS_CL_TYPE_BOOL, 0, 0, 0, 0);
+        m10_emit_call(b, "__vss_rt_has_error", NULL, 0, true, err_flag, t->line, t->col);
+        M10Block *cur = &b->blocks[b->curr_bb];
+        cur->term.kind = VSS_CL_TERM_SWITCH_BOOL;
+        cur->term.line = t->line; cur->term.col = t->col;
+        cur->term.cond_or_ret.kind = VSS_CL_OP_COPY_LOCAL;
+        cur->term.cond_or_ret.ty = VSS_CL_TYPE_BOOL;
+        cur->term.cond_or_ret.local = err_flag;
+        cur->term.target_bb = m10_get_err_bb(b);
+        cur->term.false_bb = b->mir_to_cl_bb[t->as.call.next_bb];
+        cur->terminated = true;
+    } else {
+        M10Block *cur = &b->blocks[b->curr_bb];
+        cur->term.kind = VSS_CL_TERM_GOTO;
+        cur->term.target_bb = b->mir_to_cl_bb[t->as.call.next_bb];
+        cur->terminated = true;
+    }
+}
+
+static bool m11_compile_thread_trampoline(CraneliftBackendCtx *ctx,
+                                          const char *tramp_name,
+                                          const char *worker_name,
+                                          const VSS_SysType *arg_ty,
+                                          const VSS_SysType *ret_ty,
+                                          VSS_TypeDiagList *diags,
+                                          int line,
+                                          int col) {
+    uint32_t t_params[2] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_PTR };
+    VssClFuncDecl decl = { tramp_name, t_params, 2, VSS_CL_TYPE_UNIT, 0 };
+    char *err = NULL;
+    if (!vss_cl_declare_function(ctx->cl, &decl, &err)) {
+        emit_bridge_err(diags, "E0703", line, col, err);
+        return false;
+    }
+
+    VssClLocal locs[4];
+    memset(locs, 0, sizeof(locs));
+    locs[0].ty = VSS_CL_TYPE_PTR; locs[0].is_param = 1; /* arg_buf */
+    locs[1].ty = VSS_CL_TYPE_PTR; locs[1].is_param = 1; /* ret_buf */
+    size_t loc_cnt = 2;
+
+    VssClStmt stmts[2];
+    memset(stmts, 0, sizeof(stmts));
+    size_t stmt_cnt = 0;
+
+    bool arg_agg = is_agg_type(arg_ty);
+    bool ret_agg = is_agg_type(ret_ty);
+    VssClOperand call_args[2];
+    memset(call_args, 0, sizeof(call_args));
+    size_t call_argc = 0;
+
+    if (ret_agg) {
+        call_args[call_argc].kind = VSS_CL_OP_COPY_LOCAL;
+        call_args[call_argc].ty = VSS_CL_TYPE_PTR;
+        call_args[call_argc].local = 1; /* ret_buf as sret */
+        call_argc++;
+    }
+
+    if (arg_agg) {
+        call_args[call_argc].kind = VSS_CL_OP_COPY_LOCAL;
+        call_args[call_argc].ty = VSS_CL_TYPE_PTR;
+        call_args[call_argc].local = 0;
+        call_argc++;
+    } else {
+        VssClType act = VSS_CL_TYPE_UNIT;
+        if (!map_scalar_type(arg_ty, &act)) return false;
+        if (act != VSS_CL_TYPE_UNIT) {
+            uint32_t al = (uint32_t)loc_cnt++;
+            locs[al].ty = act;
+            stmts[stmt_cnt].kind = VSS_CL_STMT_ASSIGN;
+            stmts[stmt_cnt].dest_local = al;
+            stmts[stmt_cnt].rvalue.kind = VSS_CL_RVAL_MEM_LOAD;
+            stmts[stmt_cnt].rvalue.target_ty = act;
+            stmts[stmt_cnt].rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+            stmts[stmt_cnt].rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+            stmts[stmt_cnt].rvalue.lhs.local = 0;
+            stmt_cnt++;
+            call_args[call_argc].kind = VSS_CL_OP_COPY_LOCAL;
+            call_args[call_argc].ty = act;
+            call_args[call_argc].local = al;
+            call_argc++;
+        }
+    }
+
+    VssClBlock blks[2];
+    memset(blks, 0, sizeof(blks));
+    blks[0].id = 0;
+    blks[0].stmts = stmt_cnt > 0 ? stmts : NULL;
+    blks[0].stmt_count = stmt_cnt;
+    blks[0].term.kind = VSS_CL_TERM_CALL;
+    blks[0].term.callee = worker_name;
+    blks[0].term.args = call_argc > 0 ? call_args : NULL;
+    blks[0].term.arg_count = call_argc;
+    blks[0].term.target_bb = 1;
+
+    VssClStmt ret_store;
+    memset(&ret_store, 0, sizeof(ret_store));
+    size_t b1_stmts = 0;
+    if (!ret_agg) {
+        VssClType rct = VSS_CL_TYPE_UNIT;
+        if (!map_scalar_type(ret_ty, &rct)) return false;
+        if (rct != VSS_CL_TYPE_UNIT) {
+            uint32_t rl = (uint32_t)loc_cnt++;
+            locs[rl].ty = rct;
+            blks[0].term.has_dest = 1;
+            blks[0].term.dest_local = rl;
+            ret_store.kind = VSS_CL_STMT_MEM_STORE;
+            ret_store.dest_local = 1; /* ret_buf */
+            ret_store.rvalue.target_ty = 0;
+            ret_store.rvalue.aux_u64 = 0;
+            ret_store.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+            ret_store.rvalue.lhs.ty = rct;
+            ret_store.rvalue.lhs.local = rl;
+            b1_stmts = 1;
+        }
+    }
+
+    blks[1].id = 1;
+    blks[1].stmts = b1_stmts > 0 ? &ret_store : NULL;
+    blks[1].stmt_count = b1_stmts;
+    blks[1].term.kind = VSS_CL_TERM_RETURN;
+    blks[1].term.has_dest = 0;
+
+    VssClFunction cl_fn = { tramp_name, VSS_CL_TYPE_UNIT, locs, loc_cnt, blks, 2, 0 };
+    if (!vss_cl_compile_function(ctx->cl, &cl_fn, &err)) {
+        emit_bridge_err(diags, "E0703", line, col, err);
+        return false;
+    }
+    return true;
+}
+
+static bool m11_try_lower_builtin_call(M10FnBuilder *b, const VSS_MirTerminator *t, bool *out_handled) {
+    *out_handled = false;
+    const char *callee = t->as.call.callee;
+    if (!callee) return true;
+
+    if (strcmp(callee, "shared_new") == 0 ||
+        strcmp(callee, "sync_shared_new") == 0 ||
+        strcmp(callee, "mutex_new") == 0) {
+        *out_handled = true;
+        uint32_t val_ptr = 0;
+        const VSS_SysType *val_ty = NULL;
+        size_t val_sz = 0;
+        if (!m11_operand_to_ptr(b, &t->as.call.args[0], &val_ptr, &val_ty, &val_sz, t->line, t->col)) return false;
+        bool drop_ok = true;
+        const char *dfn = m11_drop_fn_for_type(b->bctx, val_ty, b->diags, t->line, t->col, &drop_ok);
+        if (!drop_ok) return false;
+
+        const char *rt_sym = (strcmp(callee, "shared_new") == 0) ? "__vss_shared_new"
+                             : (strcmp(callee, "sync_shared_new") == 0) ? "__vss_sync_shared_new"
+                                                                        : "__vss_mutex_new";
+        uint32_t bit = (strcmp(callee, "shared_new") == 0) ? 5
+                       : (strcmp(callee, "sync_shared_new") == 0) ? 6 : 7;
+        uint32_t ptys[3] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_U64, VSS_CL_TYPE_PTR };
+        if (!ensure_m11_fn(b->bctx, bit, rt_sym, ptys, 3, VSS_CL_TYPE_PTR, b->diags, t->line, t->col)) return false;
+
+        VssClOperand *args = m10_alloc_args(b, 3);
+        args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = val_ptr;
+        args[1].kind = VSS_CL_OP_CONST_INT; args[1].ty = VSS_CL_TYPE_U64; args[1].int_val = (int64_t)val_sz;
+        if (dfn) {
+            args[2].kind = VSS_CL_OP_FUNC_ADDR; args[2].ty = VSS_CL_TYPE_PTR; args[2].data_sym = dfn;
+        } else {
+            args[2].kind = VSS_CL_OP_CONST_INT; args[2].ty = VSS_CL_TYPE_PTR; args[2].int_val = 0;
+        }
+        uint32_t res_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+        m10_emit_call(b, rt_sym, args, 3, true, res_ptr, t->line, t->col);
+
+        /* Zero moved non-Copy source arg so ownership moved into heap box */
+        const VSS_MirOperand *aop = &t->as.call.args[0];
+        if (aop->kind == VSS_MIR_OP_MOVE && aop->as.place.proj_count == 0 &&
+            aop->as.place.local < b->mir_fn->local_count && vss_layout_type_needs_drop(val_ty)) {
+            m10_emit_zero_local(b, b->mir_to_cl_local[aop->as.place.local], true, val_sz, t->line, t->col);
+        }
+        if (t->as.call.has_dest) {
+            m11_store_ptr_to_dest_slot(b, t->as.call.dest.local, res_ptr, t->line, t->col);
+        }
+        m11_finish_call_bb(b, t, true);
+        return true;
+    }
+
+    if (strcmp(callee, "sync_shared_clone") == 0) {
+        *out_handled = true;
+        uint32_t box_ptr = 0;
+        if (!m11_load_handle_ptr(b, &t->as.call.args[0], &box_ptr, t->line, t->col)) return false;
+        uint32_t p = VSS_CL_TYPE_PTR;
+        if (!ensure_m11_fn(b->bctx, 8, "__vss_sync_shared_clone", &p, 1, VSS_CL_TYPE_PTR, b->diags, t->line, t->col)) return false;
+        VssClOperand *args = m10_alloc_args(b, 1);
+        args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = box_ptr;
+        uint32_t res_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+        m10_emit_call(b, "__vss_sync_shared_clone", args, 1, true, res_ptr, t->line, t->col);
+        if (t->as.call.has_dest) m11_store_ptr_to_dest_slot(b, t->as.call.dest.local, res_ptr, t->line, t->col);
+        m11_finish_call_bb(b, t, true);
+        return true;
+    }
+
+    if (strcmp(callee, "sync_shared_get") == 0 || strcmp(callee, "sync_shared_inner") == 0) {
+        *out_handled = true;
+        bool is_inner = (strcmp(callee, "sync_shared_inner") == 0);
+        uint32_t box_ptr = 0;
+        if (!m11_load_handle_ptr(b, &t->as.call.args[0], &box_ptr, t->line, t->col)) return false;
+        const char *rsym = is_inner ? "__vss_sync_shared_data_ptr" : "__vss_sync_shared_get_i64";
+        uint32_t rty = is_inner ? VSS_CL_TYPE_PTR : VSS_CL_TYPE_I64;
+        uint32_t p = VSS_CL_TYPE_PTR;
+        if (!ensure_m11_fn(b->bctx, is_inner ? 9 : 10, rsym, &p, 1, rty, b->diags, t->line, t->col)) return false;
+        VssClOperand *args = m10_alloc_args(b, 1);
+        args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = box_ptr;
+        uint32_t dst = t->as.call.has_dest ? b->mir_to_cl_local[t->as.call.dest.local] : 0;
+        m10_emit_call(b, rsym, args, 1, t->as.call.has_dest ? true : false, dst, t->line, t->col);
+        m11_finish_call_bb(b, t, false);
+        return true;
+    }
+
+    if (strcmp(callee, "mutex_get") == 0 || strcmp(callee, "mutex_set") == 0 || strcmp(callee, "mutex_add") == 0) {
+        *out_handled = true;
+        uint32_t m_ptr = 0;
+        if (!m11_load_handle_ptr(b, &t->as.call.args[0], &m_ptr, t->line, t->col)) return false;
+        if (strcmp(callee, "mutex_get") == 0) {
+            uint32_t p = VSS_CL_TYPE_PTR;
+            if (!ensure_m11_fn(b->bctx, 11, "__vss_mutex_get_i64", &p, 1, VSS_CL_TYPE_I64, b->diags, t->line, t->col)) return false;
+            VssClOperand *args = m10_alloc_args(b, 1);
+            args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = m_ptr;
+            uint32_t dst = t->as.call.has_dest ? b->mir_to_cl_local[t->as.call.dest.local] : 0;
+            m10_emit_call(b, "__vss_mutex_get_i64", args, 1, t->as.call.has_dest ? true : false, dst, t->line, t->col);
+            m11_finish_call_bb(b, t, false);
+            return true;
+        }
+        VssClOperand vop;
+        if (!m10_lower_operand(b, &t->as.call.args[1], &vop, NULL, t->line, t->col)) return false;
+        bool is_add = (strcmp(callee, "mutex_add") == 0);
+        const char *rsym = is_add ? "__vss_mutex_add_i64" : "__vss_mutex_set_i64";
+        uint32_t ptys[2] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_I64 };
+        if (!ensure_m11_fn(b->bctx, is_add ? 12 : 13, rsym, ptys, 2, is_add ? VSS_CL_TYPE_I64 : VSS_CL_TYPE_UNIT, b->diags, t->line, t->col)) return false;
+        VssClOperand *args = m10_alloc_args(b, 2);
+        args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = m_ptr;
+        args[1] = vop;
+        uint32_t dst = t->as.call.has_dest ? b->mir_to_cl_local[t->as.call.dest.local] : 0;
+        m10_emit_call(b, rsym, args, 2, (is_add && t->as.call.has_dest) ? true : false, dst, t->line, t->col);
+        m11_finish_call_bb(b, t, false);
+        return true;
+    }
+
+    if (strcmp(callee, "channel_new_i64") == 0 || strcmp(callee, "channel_new_text") == 0) {
+        *out_handled = true;
+        bool is_text = (strcmp(callee, "channel_new_text") == 0);
+        VssClOperand cap_op;
+        if (!m10_lower_operand(b, &t->as.call.args[0], &cap_op, NULL, t->line, t->col)) return false;
+        size_t psz = b->bctx->target.pointer_size ? b->bctx->target.pointer_size : 8;
+        size_t esz = is_text ? (psz + 16) : 8;
+        uint32_t ptys[3] = { VSS_CL_TYPE_I64, VSS_CL_TYPE_U64, VSS_CL_TYPE_BOOL };
+        if (!ensure_m11_fn(b->bctx, 14, "__vss_channel_new", ptys, 3, VSS_CL_TYPE_PTR, b->diags, t->line, t->col)) return false;
+        VssClOperand *args = m10_alloc_args(b, 3);
+        args[0] = cap_op;
+        args[1].kind = VSS_CL_OP_CONST_INT; args[1].ty = VSS_CL_TYPE_U64; args[1].int_val = (int64_t)esz;
+        args[2].kind = VSS_CL_OP_CONST_BOOL; args[2].ty = VSS_CL_TYPE_BOOL; args[2].bool_val = is_text ? 1 : 0;
+        uint32_t res_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+        m10_emit_call(b, "__vss_channel_new", args, 3, true, res_ptr, t->line, t->col);
+        if (t->as.call.has_dest) m11_store_ptr_to_dest_slot(b, t->as.call.dest.local, res_ptr, t->line, t->col);
+        m11_finish_call_bb(b, t, true);
+        return true;
+    }
+
+    if (strcmp(callee, "channel_send") == 0) {
+        *out_handled = true;
+        uint32_t ch_ptr = 0;
+        if (!m11_load_handle_ptr(b, &t->as.call.args[0], &ch_ptr, t->line, t->col)) return false;
+        uint32_t val_ptr = 0;
+        if (!m11_operand_to_ptr(b, &t->as.call.args[1], &val_ptr, NULL, NULL, t->line, t->col)) return false;
+        uint32_t ptys[2] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_PTR };
+        if (!ensure_m11_fn(b->bctx, 15, "__vss_channel_send", ptys, 2, VSS_CL_TYPE_BOOL, b->diags, t->line, t->col)) return false;
+        VssClOperand *args = m10_alloc_args(b, 2);
+        args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = ch_ptr;
+        args[1].kind = VSS_CL_OP_COPY_LOCAL; args[1].ty = VSS_CL_TYPE_PTR; args[1].local = val_ptr;
+        uint32_t dst = t->as.call.has_dest ? b->mir_to_cl_local[t->as.call.dest.local] : 0;
+        m10_emit_call(b, "__vss_channel_send", args, 2, t->as.call.has_dest ? true : false, dst, t->line, t->col);
+        m11_finish_call_bb(b, t, true);
+        return true;
+    }
+
+    if (strcmp(callee, "channel_recv") == 0) {
+        *out_handled = true;
+        uint32_t ch_ptr = 0;
+        if (!m11_load_handle_ptr(b, &t->as.call.args[0], &ch_ptr, t->line, t->col)) return false;
+        const VSS_SysType *dst_ty = t->as.call.has_dest ? b->mir_fn->locals[t->as.call.dest.local].type : NULL;
+        bool dst_agg = is_agg_type(dst_ty);
+        uint32_t out_ptr_loc = 0;
+        if (dst_agg) {
+            out_ptr_loc = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+            VssClStmt as;
+            memset(&as, 0, sizeof(as));
+            as.kind = VSS_CL_STMT_ASSIGN;
+            as.dest_local = out_ptr_loc;
+            as.rvalue.kind = VSS_CL_RVAL_USE;
+            as.rvalue.lhs.kind = VSS_CL_OP_LOCAL_ADDR;
+            as.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+            as.rvalue.lhs.local = b->mir_to_cl_local[t->as.call.dest.local];
+            m10_emit_stmt(b, as);
+        } else {
+            uint32_t tmp_slot = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 1, 8, 8);
+            m10_emit_zero_local(b, tmp_slot, true, 8, t->line, t->col);
+            out_ptr_loc = tmp_slot; /* We'll pass LOCAL_ADDR below */
+            uint32_t ptys[2] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_PTR };
+            if (!ensure_m11_fn(b->bctx, 16, "__vss_channel_recv", ptys, 2, VSS_CL_TYPE_BOOL, b->diags, t->line, t->col)) return false;
+            VssClOperand *args = m10_alloc_args(b, 2);
+            args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = ch_ptr;
+            args[1].kind = VSS_CL_OP_LOCAL_ADDR; args[1].ty = VSS_CL_TYPE_PTR; args[1].local = tmp_slot;
+            m10_emit_call(b, "__vss_channel_recv", args, 2, false, 0, t->line, t->col);
+            if (t->as.call.has_dest) {
+                VssClType sc_ty = VSS_CL_TYPE_I64;
+                map_scalar_type(dst_ty, &sc_ty);
+                VssClStmt ld;
+                memset(&ld, 0, sizeof(ld));
+                ld.kind = VSS_CL_STMT_ASSIGN;
+                ld.dest_local = b->mir_to_cl_local[t->as.call.dest.local];
+                ld.rvalue.kind = VSS_CL_RVAL_MEM_LOAD;
+                ld.rvalue.target_ty = sc_ty;
+                ld.rvalue.lhs.kind = VSS_CL_OP_LOCAL_ADDR;
+                ld.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                ld.rvalue.lhs.local = tmp_slot;
+                m10_emit_stmt(b, ld);
+            }
+            m11_finish_call_bb(b, t, true);
+            return true;
+        }
+        uint32_t ptys[2] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_PTR };
+        if (!ensure_m11_fn(b->bctx, 16, "__vss_channel_recv", ptys, 2, VSS_CL_TYPE_BOOL, b->diags, t->line, t->col)) return false;
+        VssClOperand *args = m10_alloc_args(b, 2);
+        args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = ch_ptr;
+        args[1].kind = VSS_CL_OP_COPY_LOCAL; args[1].ty = VSS_CL_TYPE_PTR; args[1].local = out_ptr_loc;
+        m10_emit_call(b, "__vss_channel_recv", args, 2, false, 0, t->line, t->col);
+        m11_finish_call_bb(b, t, true);
+        return true;
+    }
+
+    if (strcmp(callee, "channel_close") == 0) {
+        *out_handled = true;
+        uint32_t ch_ptr = 0;
+        if (!m11_load_handle_ptr(b, &t->as.call.args[0], &ch_ptr, t->line, t->col)) return false;
+        uint32_t p = VSS_CL_TYPE_PTR;
+        if (!ensure_m11_fn(b->bctx, 17, "__vss_channel_close", &p, 1, VSS_CL_TYPE_UNIT, b->diags, t->line, t->col)) return false;
+        VssClOperand *args = m10_alloc_args(b, 1);
+        args[0].kind = VSS_CL_OP_COPY_LOCAL; args[0].ty = VSS_CL_TYPE_PTR; args[0].local = ch_ptr;
+        m10_emit_call(b, "__vss_channel_close", args, 1, false, 0, t->line, t->col);
+        m11_finish_call_bb(b, t, false);
+        return true;
+    }
+
+    if (strcmp(callee, "thread_spawn") == 0) {
+        *out_handled = true;
+        const VSS_MirOperand *fn_op = &t->as.call.args[0];
+        if (fn_op->kind != VSS_MIR_OP_CONST || !fn_op->as.constant.type ||
+            fn_op->as.constant.type->kind != VSS_SYS_TYPE_FN || !fn_op->as.constant.val.text) {
+            vss_type_diag_emit(b->diags, "E0702", t->line, t->col, NULL, NULL,
+                               "thread_spawn requires a named task function.");
+            return false;
+        }
+        const char *worker_name = fn_op->as.constant.val.text;
+        const VSS_SysType *fn_ty = fn_op->as.constant.type;
+        const VSS_SysType *arg_ty = fn_ty->as.fn.params[0];
+        const VSS_SysType *ret_ty = fn_ty->as.fn.ret;
+
+        char tramp_buf[128];
+        snprintf(tramp_buf, sizeof(tramp_buf), "__vss_tramp_%s_%u", worker_name, b->bctx->tramp_counter++);
+        char *tramp_sym = (char *)malloc(strlen(tramp_buf) + 1);
+        if (!tramp_sym) return false;
+        memcpy(tramp_sym, tramp_buf, strlen(tramp_buf) + 1);
+        b->str_syms = (char **)realloc(b->str_syms, (b->str_sym_count + 1) * sizeof(char *));
+        b->str_syms[b->str_sym_count++] = tramp_sym;
+        if (!m11_compile_thread_trampoline(b->bctx, tramp_sym, worker_name, arg_ty, ret_ty, b->diags, t->line, t->col)) {
+            return false;
+        }
+
+        uint32_t arg_ptr = 0;
+        const VSS_SysType *op_arg_ty = NULL;
+        size_t arg_sz = 0;
+        if (!m11_operand_to_ptr(b, &t->as.call.args[1], &arg_ptr, &op_arg_ty, &arg_sz, t->line, t->col)) return false;
+
+        VSS_TypeLayout rlay;
+        if (!vss_layout_compute(&b->bctx->target, ret_ty, &rlay)) return false;
+        size_t ret_sz = rlay.size;
+        vss_layout_free(&rlay);
+
+        uint32_t ptys[5] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_PTR, VSS_CL_TYPE_U64, VSS_CL_TYPE_U64, VSS_CL_TYPE_BOOL };
+        if (!ensure_m11_fn(b->bctx, 18, "__vss_thread_spawn", ptys, 5, VSS_CL_TYPE_PTR, b->diags, t->line, t->col)) return false;
+
+        bool move_arg = (t->as.call.args[1].kind == VSS_MIR_OP_MOVE &&
+                         t->as.call.args[1].as.place.proj_count == 0 &&
+                         vss_layout_type_needs_drop(arg_ty));
+        VssClOperand *args = m10_alloc_args(b, 5);
+        args[0].kind = VSS_CL_OP_FUNC_ADDR; args[0].ty = VSS_CL_TYPE_PTR; args[0].data_sym = tramp_sym;
+        args[1].kind = VSS_CL_OP_COPY_LOCAL; args[1].ty = VSS_CL_TYPE_PTR; args[1].local = arg_ptr;
+        args[2].kind = VSS_CL_OP_CONST_INT; args[2].ty = VSS_CL_TYPE_U64; args[2].int_val = (int64_t)arg_sz;
+        args[3].kind = VSS_CL_OP_CONST_INT; args[3].ty = VSS_CL_TYPE_U64; args[3].int_val = (int64_t)ret_sz;
+        args[4].kind = VSS_CL_OP_CONST_BOOL; args[4].ty = VSS_CL_TYPE_BOOL; args[4].bool_val = move_arg ? 1 : 0;
+        uint32_t jh_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+        m10_emit_call(b, "__vss_thread_spawn", args, 5, true, jh_ptr, t->line, t->col);
+        if (t->as.call.has_dest) m11_store_ptr_to_dest_slot(b, t->as.call.dest.local, jh_ptr, t->line, t->col);
+        m11_finish_call_bb(b, t, true);
+        return true;
+    }
+
+    if (strcmp(callee, "thread_join") == 0) {
+        *out_handled = true;
+        VssClOperand h_op;
+        if (!m10_lower_operand(b, &t->as.call.args[0], &h_op, NULL, t->line, t->col)) return false;
+        const VSS_SysType *dst_ty = t->as.call.has_dest ? b->mir_fn->locals[t->as.call.dest.local].type : NULL;
+        bool dst_agg = is_agg_type(dst_ty);
+        uint32_t ptys[2] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_PTR };
+        if (!ensure_m11_fn(b->bctx, 19, "__vss_thread_join", ptys, 2, VSS_CL_TYPE_BOOL, b->diags, t->line, t->col)) return false;
+
+        if (dst_agg) {
+            VssClOperand *args = m10_alloc_args(b, 2);
+            args[0] = h_op;
+            args[1].kind = VSS_CL_OP_LOCAL_ADDR; args[1].ty = VSS_CL_TYPE_PTR;
+            args[1].local = b->mir_to_cl_local[t->as.call.dest.local];
+            m10_emit_call(b, "__vss_thread_join", args, 2, false, 0, t->line, t->col);
+        } else {
+            uint32_t tmp_slot = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 1, 8, 8);
+            m10_emit_zero_local(b, tmp_slot, true, 8, t->line, t->col);
+            VssClOperand *args = m10_alloc_args(b, 2);
+            args[0] = h_op;
+            args[1].kind = VSS_CL_OP_LOCAL_ADDR; args[1].ty = VSS_CL_TYPE_PTR; args[1].local = tmp_slot;
+            m10_emit_call(b, "__vss_thread_join", args, 2, false, 0, t->line, t->col);
+            if (t->as.call.has_dest && dst_ty && dst_ty->kind != VSS_SYS_TYPE_UNIT) {
+                VssClType sc_ty = VSS_CL_TYPE_I64;
+                map_scalar_type(dst_ty, &sc_ty);
+                VssClStmt ld;
+                memset(&ld, 0, sizeof(ld));
+                ld.kind = VSS_CL_STMT_ASSIGN;
+                ld.dest_local = b->mir_to_cl_local[t->as.call.dest.local];
+                ld.rvalue.kind = VSS_CL_RVAL_MEM_LOAD;
+                ld.rvalue.target_ty = sc_ty;
+                ld.rvalue.lhs.kind = VSS_CL_OP_LOCAL_ADDR;
+                ld.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                ld.rvalue.lhs.local = tmp_slot;
+                m10_emit_stmt(b, ld);
+            }
+        }
+        m11_finish_call_bb(b, t, true);
+        return true;
+    }
+
+    return true;
+}
+
 static bool cl_backend_compile_function(void *raw_ctx,
                                         const VSS_MirFunction *fn,
                                         VSS_TypeDiagList *diags) {
@@ -1235,6 +1879,10 @@ static bool cl_backend_compile_function(void *raw_ctx,
             }
 
             case VSS_MIR_TERM_CALL: {
+                bool m11_handled = false;
+                if (!m11_try_lower_builtin_call(&b, t, &m11_handled)) { ok = false; break; }
+                if (m11_handled) break;
+
                 bool is_say = (t->as.call.callee && strcmp(t->as.call.callee, "__say") == 0);
                 if (is_say) {
                     if (t->as.call.arg_count != 1) {

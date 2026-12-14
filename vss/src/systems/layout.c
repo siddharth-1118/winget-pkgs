@@ -21,6 +21,21 @@ static bool is_option_type(const VSS_SysType *t) {
            t->as.generic_app.arg_count == 1;
 }
 
+static bool is_concurrency_handle_type(const VSS_SysType *t) {
+    if (!t || t->kind != VSS_SYS_TYPE_GENERIC_APP || !t->as.generic_app.base ||
+        t->as.generic_app.base->kind != VSS_SYS_TYPE_SHAPE ||
+        !t->as.generic_app.base->as.shape.name ||
+        t->as.generic_app.arg_count != 1) {
+        return false;
+    }
+    const char *nm = t->as.generic_app.base->as.shape.name;
+    return strcmp(nm, "Shared") == 0 ||
+           strcmp(nm, "SyncShared") == 0 ||
+           strcmp(nm, "Mutex") == 0 ||
+           strcmp(nm, "Channel") == 0 ||
+           strcmp(nm, "JoinHandle") == 0;
+}
+
 bool vss_layout_type_needs_drop(const VSS_SysType *ty) {
     if (!ty) return false;
     switch (ty->kind) {
@@ -42,6 +57,9 @@ bool vss_layout_type_needs_drop(const VSS_SysType *ty) {
         case VSS_SYS_TYPE_GENERIC_APP:
             if (is_option_type(ty)) {
                 return vss_layout_type_needs_drop(ty->as.generic_app.args[0]);
+            }
+            if (is_concurrency_handle_type(ty)) {
+                return true;
             }
             return false;
         default:
@@ -199,6 +217,13 @@ bool vss_layout_compute(const VSS_TargetConfig *target,
                 out->is_aggregate = true;
                 out->needs_drop = inner.needs_drop;
                 vss_layout_free(&inner);
+                return true;
+            }
+            if (is_concurrency_handle_type(ty)) {
+                out->size = ptr_sz;
+                out->align = ptr_sz;
+                out->is_aggregate = true;
+                out->needs_drop = true;
                 return true;
             }
             return false;

@@ -46,7 +46,8 @@ typedef enum {
     VSS_CL_OP_COPY_LOCAL = 4,
     VSS_CL_OP_MOVE_LOCAL = 5,
     VSS_CL_OP_LOCAL_ADDR = 6,
-    VSS_CL_OP_DATA_ADDR = 7
+    VSS_CL_OP_DATA_ADDR = 7,
+    VSS_CL_OP_FUNC_ADDR = 8
 } VssClOperandKind;
 
 typedef struct {
