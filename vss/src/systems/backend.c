@@ -388,6 +388,7 @@ static uint32_t m10_materialize_text_lit(M10FnBuilder *b, const char *s, int lin
     /* Rewire m10_emit_call's cont_bb to chk_bb so we can check ok_bool -> cont_bb / err_bb */
     /* Wait: m10_emit_call already set cur->term.target_bb = new_bb and b->curr_bb = new_bb! */
     /* Let's check ok_bool in b->curr_bb and switch to cont_bb / err_bb */
+    uint32_t ebb = m10_get_err_bb(b);
     M10Block *chk = &b->blocks[b->curr_bb];
     chk->term.kind = VSS_CL_TERM_SWITCH_BOOL;
     chk->term.line = line; chk->term.col = col;
@@ -395,7 +396,7 @@ static uint32_t m10_materialize_text_lit(M10FnBuilder *b, const char *s, int lin
     chk->term.cond_or_ret.ty = VSS_CL_TYPE_BOOL;
     chk->term.cond_or_ret.local = ok_bool;
     chk->term.target_bb = cont_bb;
-    chk->term.false_bb = m10_get_err_bb(b);
+    chk->term.false_bb = ebb;
     chk->terminated = true;
     b->curr_bb = cont_bb;
     return tmp;
@@ -1122,13 +1123,14 @@ static void m11_finish_call_bb(M10FnBuilder *b, const VSS_MirTerminator *t, bool
     if (check_err && ensure_rt_has_error(b->bctx, b->diags, t->line, t->col)) {
         uint32_t err_flag = m10_add_local(b, VSS_CL_TYPE_BOOL, 0, 0, 0, 0);
         m10_emit_call(b, "__vss_rt_has_error", NULL, 0, true, err_flag, t->line, t->col);
+        uint32_t ebb = m10_get_err_bb(b);
         M10Block *cur = &b->blocks[b->curr_bb];
         cur->term.kind = VSS_CL_TERM_SWITCH_BOOL;
         cur->term.line = t->line; cur->term.col = t->col;
         cur->term.cond_or_ret.kind = VSS_CL_OP_COPY_LOCAL;
         cur->term.cond_or_ret.ty = VSS_CL_TYPE_BOOL;
         cur->term.cond_or_ret.local = err_flag;
-        cur->term.target_bb = m10_get_err_bb(b);
+        cur->term.target_bb = ebb;
         cur->term.false_bb = b->mir_to_cl_bb[t->as.call.next_bb];
         cur->terminated = true;
     } else {
@@ -1287,7 +1289,24 @@ static bool m11_try_lower_builtin_call(M10FnBuilder *b, const VSS_MirTerminator 
         uint32_t res_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
         m10_emit_call(b, rt_sym, args, 3, true, res_ptr, t->line, t->col);
 
-        /* Zero moved non-Copy source arg so ownership moved into heap box */
+        /* Check allocation error BEFORE zeroing moved source arg so err_bb cleans up args[0]! */
+        if (ensure_rt_has_error(b->bctx, b->diags, t->line, t->col)) {
+            uint32_t err_flag = m10_add_local(b, VSS_CL_TYPE_BOOL, 0, 0, 0, 0);
+            m10_emit_call(b, "__vss_rt_has_error", NULL, 0, true, err_flag, t->line, t->col);
+            uint32_t ok_bb = m10_new_block(b);
+            uint32_t ebb = m10_get_err_bb(b);
+            M10Block *cur = &b->blocks[b->curr_bb];
+            cur->term.kind = VSS_CL_TERM_SWITCH_BOOL;
+            cur->term.line = t->line; cur->term.col = t->col;
+            cur->term.cond_or_ret.kind = VSS_CL_OP_COPY_LOCAL;
+            cur->term.cond_or_ret.ty = VSS_CL_TYPE_BOOL;
+            cur->term.cond_or_ret.local = err_flag;
+            cur->term.target_bb = ebb;
+            cur->term.false_bb = ok_bb;
+            cur->terminated = true;
+            b->curr_bb = ok_bb;
+        }
+
         const VSS_MirOperand *aop = &t->as.call.args[0];
         if (aop->kind == VSS_MIR_OP_MOVE && aop->as.place.proj_count == 0 &&
             aop->as.place.local < b->mir_fn->local_count && vss_layout_type_needs_drop(val_ty)) {
@@ -1296,7 +1315,7 @@ static bool m11_try_lower_builtin_call(M10FnBuilder *b, const VSS_MirTerminator 
         if (t->as.call.has_dest) {
             m11_store_ptr_to_dest_slot(b, t->as.call.dest.local, res_ptr, t->line, t->col);
         }
-        m11_finish_call_bb(b, t, true);
+        m11_finish_call_bb(b, t, false);
         return true;
     }
 

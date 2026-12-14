@@ -41,10 +41,16 @@ OBJS = src\ast.obj \
        src\systems\layout.obj \
        src\systems\backend.obj
 
-all: $(TARGET)
+all: $(TARGET) runtime\vss_native_rt.lib
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) /Fe:$@ $(OBJS) /link $(LDFLAGS)
+
+runtime\vss_native_rt.obj: runtime\vss_native_rt.c
+	$(CC) $(CFLAGS) /c runtime\vss_native_rt.c /Fo:runtime\vss_native_rt.obj
+
+runtime\vss_native_rt.lib: runtime\vss_native_rt.obj
+	lib.exe /nologo /OUT:runtime\vss_native_rt.lib runtime\vss_native_rt.obj
 
 .c.obj:
 	$(CC) $(CFLAGS) /c $< /Fo:$@

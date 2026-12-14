@@ -703,11 +703,11 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
                     VSS_SysType *inner = vss_sys_check_expr(tc, expr->as.call.args[0]);
                     if (inner->kind == VSS_SYS_TYPE_ERROR) return tc->arena.t_error;
                     inner = vss_sys_type_resolve_defaults(&tc->arena, inner);
-                    if (!vss_sys_type_is_send(inner) || !vss_sys_type_is_sync(inner)) {
+                    if (!vss_sys_type_is_send(inner) || !vss_sys_type_is_sync(inner) || vss_sys_type_contains_ref(inner)) {
                         char tbuf[128];
                         vss_sys_type_to_string(inner, tbuf, sizeof(tbuf));
-                        vss_type_diag_emit(&tc->diags, "E0601", expr->line, expr->column, "Send + Sync", tbuf,
-                                           "Type '%s' does not implement Send + Sync for SyncShared[T].", tbuf);
+                        vss_type_diag_emit(&tc->diags, "E0601", expr->line, expr->column, "Send + Sync (no borrowed refs)", tbuf,
+                                           "Type '%s' does not implement Send + Sync (or contains non-'static reference) for SyncShared[T].", tbuf);
                         return tc->arena.t_error;
                     }
                     return vss_sys_type_sync_shared(&tc->arena, inner);
@@ -754,11 +754,11 @@ VSS_SysType *vss_sys_check_expr(VSS_SysTypeChecker *tc, VSS_Expr *expr) {
                     VSS_SysType *inner = vss_sys_check_expr(tc, expr->as.call.args[0]);
                     if (inner->kind == VSS_SYS_TYPE_ERROR) return tc->arena.t_error;
                     inner = vss_sys_type_resolve_defaults(&tc->arena, inner);
-                    if (!vss_sys_type_is_send(inner)) {
+                    if (!vss_sys_type_is_send(inner) || vss_sys_type_contains_ref(inner)) {
                         char tbuf[128];
                         vss_sys_type_to_string(inner, tbuf, sizeof(tbuf));
-                        vss_type_diag_emit(&tc->diags, "E0601", expr->line, expr->column, "Send", tbuf,
-                                           "Type '%s' does not implement Send for Mutex[T].", tbuf);
+                        vss_type_diag_emit(&tc->diags, "E0601", expr->line, expr->column, "Send (no borrowed refs)", tbuf,
+                                           "Type '%s' does not implement Send (or contains non-'static reference) for Mutex[T].", tbuf);
                         return tc->arena.t_error;
                     }
                     return vss_sys_type_mutex(&tc->arena, inner);

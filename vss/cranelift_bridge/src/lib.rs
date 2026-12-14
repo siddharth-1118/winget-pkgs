@@ -1120,7 +1120,7 @@ pub extern "C" fn vss_cl_compile_function(
         if let Err(e) = module.define_function(func_id, &mut ctx.codegen_ctx) {
             ctx.codegen_ctx.clear();
             ctx.builder_ctx = FunctionBuilderContext::new();
-            return Err(format!("define_function '{name}' failed: {e}"));
+            return Err(format!("define_function '{name}' failed: {e:?}"));
         }
         ctx.codegen_ctx.clear();
         Ok(())
