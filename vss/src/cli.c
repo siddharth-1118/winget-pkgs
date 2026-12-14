@@ -2417,6 +2417,7 @@ int vss_run_cli(int argc, char **argv) {
         const char *backend_arg = "cranelift";
         bool verbose = false;
         bool force = false;
+        bool timings = false;
 
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -2429,6 +2430,8 @@ int vss_run_cli(int argc, char **argv) {
                 verbose = true;
             } else if (strcmp(argv[i], "--force") == 0) {
                 force = true;
+            } else if (strcmp(argv[i], "--timings") == 0) {
+                timings = true;
             } else if (argv[i][0] == '-') {
                 fprintf(stderr, "\033[1;31mError:\033[0m Unknown flag '%s'. Usage: vss compile-native <file.vss> [-o <out.obj>] [--target <triple>] [--backend cranelift] [--verbose] [--force]\n", argv[i]);
                 return 1;
@@ -2466,6 +2469,7 @@ int vss_run_cli(int argc, char **argv) {
             fprintf(stderr, "\033[1;31mError:\033[0m Could not read file '%s'\n", target_path);
             return 1;
         }
+        double t0 = vss_time_ms();
         vss_current_source = source;
         VSS_Lexer lexer;
         vss_lexer_init(&lexer, source);
@@ -2493,6 +2497,7 @@ int vss_run_cli(int argc, char **argv) {
                 vss_type_diag_print_all(&tc.diags);
                 exit_code = 1;
             } else {
+                double t_fe = vss_time_ms();
                 VSS_MirProgram mir_prog;
                 if (!vss_mir_lower_program(&tc, ast, &mir_prog)) {
                     vss_type_diag_print_all(&tc.diags);
@@ -2503,12 +2508,22 @@ int vss_run_cli(int argc, char **argv) {
                 } else if (!vss_borrow_check_program(&mir_prog, &tc.diags)) {
                     vss_type_diag_print_all(&tc.diags);
                     exit_code = 1;
-                } else if (!vss_backend_compile_program(&mir_prog, &tc, &opts)) {
-                    vss_type_diag_print_all(&tc.diags);
-                    exit_code = 1;
-                } else if (verbose) {
-                    printf("Emitted native object '%s' for target '%s' via '%s'\n",
-                           out_arg, opts.target.triple, backend_arg);
+                } else {
+                    double t_mir = vss_time_ms();
+                    if (!vss_backend_compile_program(&mir_prog, &tc, &opts)) {
+                        vss_type_diag_print_all(&tc.diags);
+                        exit_code = 1;
+                    } else {
+                        double t_be = vss_time_ms();
+                        if (timings) {
+                            printf("TIMINGS frontend_ms=%.3f mir_safety_ms=%.3f codegen_emit_ms=%.3f\n",
+                                   t_fe - t0, t_mir - t_fe, t_be - t_mir);
+                        }
+                        if (verbose) {
+                            printf("Emitted native object '%s' for target '%s' via '%s'\n",
+                                   out_arg, opts.target.triple, backend_arg);
+                        }
+                    }
                 }
                 vss_mir_program_free(&mir_prog);
             }

@@ -302,7 +302,8 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
                 return vss_mir_op_const_float(t, expr->as.number);
             }
             VSS_SysType *t = (hint_type && vss_sys_type_is_integer(hint_type)) ? hint_type : mb->tc->arena.t_i64;
-            return vss_mir_op_const_int(t, (int64_t)expr->as.number);
+            int64_t iv = expr->has_int_val ? expr->int_val : (int64_t)expr->as.number;
+            return vss_mir_op_const_int(t, iv);
         }
         case VSS_EXPR_STRING:
             return vss_mir_op_const_text(&mb->tc->arena, expr->as.string);

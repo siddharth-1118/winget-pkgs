@@ -196,8 +196,16 @@ VSS_Expr *vss_expr_new_unary(VSS_TokenType op, VSS_Expr *operand, int line, int 
             int span_start = operand->token_start_id;
             int span_end = operand->token_end_id;
             double val = -operand->as.number;
+            bool is_float = operand->is_float_literal;
+            bool has_int = operand->has_int_val;
+            int64_t int_v = has_int ? (int64_t)(0ULL - (uint64_t)operand->int_val) : 0;
             vss_expr_free(operand);
             VSS_Expr *folded = vss_expr_new_number(val, line, column);
+            if (folded) {
+                folded->is_float_literal = is_float;
+                folded->has_int_val = has_int;
+                folded->int_val = int_v;
+            }
             copy_expr_span(folded, span_start, span_end);
             return folded;
         }

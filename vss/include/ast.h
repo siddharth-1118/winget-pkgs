@@ -50,6 +50,8 @@ struct VSS_Expr {
     int token_start_id;
     int token_end_id;
     bool is_float_literal;
+    bool has_int_val;
+    int64_t int_val;
     union {
         double number;
         char *string;
@@ -193,6 +195,8 @@ struct VSS_Stmt {
     int token_start_id;
     int token_end_id;
     bool is_float_literal;
+    bool has_int_val;
+    int64_t int_val;
     union {
         struct {
             char *name;

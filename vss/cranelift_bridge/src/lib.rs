@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Write;
+use std::mem::{align_of, size_of};
 use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::str::FromStr;
 
@@ -133,6 +135,27 @@ fn set_err(out_err: *mut *mut c_char, msg: &str) {
             *out_err = cs.into_raw();
         }
     }
+}
+
+unsafe fn slice_from_raw<'a, T>(
+    ptr: *const T,
+    count: usize,
+    what: &str,
+) -> Result<&'a [T], String> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(format!("null {what} pointer with non-zero count {count}"));
+    }
+    if (ptr as usize) % align_of::<T>() != 0 {
+        return Err(format!("unaligned {what} pointer across C ABI"));
+    }
+    let max_elems = (isize::MAX as usize) / size_of::<T>().max(1);
+    if count > max_elems {
+        return Err(format!("{what} count {count} exceeds addressable limit"));
+    }
+    Ok(std::slice::from_raw_parts(ptr, count))
 }
 
 unsafe fn cstr_to_str<'a>(p: *const c_char) -> Result<&'a str, String> {
@@ -369,17 +392,16 @@ pub extern "C" fn vss_cl_version() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn vss_cl_is_target_supported(target_triple: *const c_char) -> u8 {
-    let Ok(tstr) = (unsafe { cstr_to_str(target_triple) }) else {
-        return 0;
-    };
-    let Ok(triple) = Triple::from_str(tstr) else {
-        return 0;
-    };
-    if isa::lookup(triple).is_ok() {
-        1
-    } else {
-        0
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(tstr) = (unsafe { cstr_to_str(target_triple) }) else {
+            return 0;
+        };
+        let Ok(triple) = Triple::from_str(tstr) else {
+            return 0;
+        };
+        if isa::lookup(triple).is_ok() { 1 } else { 0 }
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -389,80 +411,64 @@ pub extern "C" fn vss_cl_context_create(
     is_pic: u8,
     out_err: *mut *mut c_char,
 ) -> *mut VssClContext {
-    let tstr = match unsafe { cstr_to_str(target_triple) } {
-        Ok(s) => s,
-        Err(e) => {
-            set_err(out_err, &e);
-            return ptr::null_mut();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let tstr = unsafe { cstr_to_str(target_triple) }?;
+        let mname = unsafe { cstr_to_str(module_name) }?;
+        if mname.is_empty() {
+            return Err("module_name cannot be empty".to_string());
         }
-    };
-    let mname = match unsafe { cstr_to_str(module_name) } {
-        Ok(s) => s,
-        Err(e) => {
-            set_err(out_err, &e);
-            return ptr::null_mut();
-        }
-    };
+        let triple = Triple::from_str(tstr)
+            .map_err(|e| format!("invalid target triple '{tstr}': {e}"))?;
 
-    let triple = match Triple::from_str(tstr) {
-        Ok(t) => t,
-        Err(e) => {
-            set_err(out_err, &format!("invalid target triple '{tstr}': {e}"));
-            return ptr::null_mut();
+        let mut flag_builder = settings::builder();
+        if is_pic != 0 {
+            let _ = flag_builder.set("is_pic", "true");
         }
-    };
+        let _ = flag_builder.set("opt_level", "none");
 
-    let mut flag_builder = settings::builder();
-    if is_pic != 0 {
-        let _ = flag_builder.set("is_pic", "true");
+        let isa_builder = isa::lookup(triple)
+            .map_err(|e| format!("unsupported target '{tstr}': {e}"))?;
+        let isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .map_err(|e| format!("ISA initialization failed: {e}"))?;
+
+        let ptr_type = isa.pointer_type();
+        let obj_builder = ObjectBuilder::new(isa, mname, cranelift_module::default_libcall_names())
+            .map_err(|e| format!("ObjectBuilder failed: {e}"))?;
+
+        let module = ObjectModule::new(obj_builder);
+        let codegen_ctx = module.make_context();
+
+        Ok(Box::into_raw(Box::new(VssClContext {
+            module: Some(module),
+            codegen_ctx,
+            builder_ctx: FunctionBuilderContext::new(),
+            funcs: HashMap::new(),
+            globals: HashMap::new(),
+            ptr_type,
+        })))
+    })) {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            set_err(out_err, &e);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_err(out_err, "internal Rust panic in vss_cl_context_create");
+            ptr::null_mut()
+        }
     }
-    let _ = flag_builder.set("opt_level", "none");
-
-    let isa_builder = match isa::lookup(triple) {
-        Ok(b) => b,
-        Err(e) => {
-            set_err(out_err, &format!("unsupported target '{tstr}': {e}"));
-            return ptr::null_mut();
-        }
-    };
-
-    let isa = match isa_builder.finish(settings::Flags::new(flag_builder)) {
-        Ok(i) => i,
-        Err(e) => {
-            set_err(out_err, &format!("ISA initialization failed: {e}"));
-            return ptr::null_mut();
-        }
-    };
-
-    let ptr_type = isa.pointer_type();
-    let obj_builder = match ObjectBuilder::new(isa, mname, cranelift_module::default_libcall_names()) {
-        Ok(b) => b,
-        Err(e) => {
-            set_err(out_err, &format!("ObjectBuilder failed: {e}"));
-            return ptr::null_mut();
-        }
-    };
-
-    let module = ObjectModule::new(obj_builder);
-    let codegen_ctx = module.make_context();
-
-    Box::into_raw(Box::new(VssClContext {
-        module: Some(module),
-        codegen_ctx,
-        builder_ctx: FunctionBuilderContext::new(),
-        funcs: HashMap::new(),
-        globals: HashMap::new(),
-        ptr_type,
-    }))
 }
 
 #[no_mangle]
 pub extern "C" fn vss_cl_context_destroy(ctx: *mut VssClContext) {
-    if !ctx.is_null() {
-        unsafe {
-            drop(Box::from_raw(ctx));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ctx.is_null() {
+            unsafe {
+                drop(Box::from_raw(ctx));
+            }
         }
-    }
+    }));
 }
 
 #[no_mangle]
@@ -471,41 +477,47 @@ pub extern "C" fn vss_cl_declare_global(
     decl: *const VssClGlobalDecl,
     out_err: *mut *mut c_char,
 ) -> u8 {
-    if ctx.is_null() || decl.is_null() {
-        set_err(out_err, "null pointer passed to vss_cl_declare_global");
-        return 0;
-    }
-    let ctx = unsafe { &mut *ctx };
-    let decl = unsafe { &*decl };
-    let Some(module) = ctx.module.as_mut() else {
-        set_err(out_err, "module already finalized");
-        return 0;
-    };
-    let name = match unsafe { cstr_to_str(decl.name) } {
-        Ok(s) => s,
-        Err(e) => {
+    match catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if ctx.is_null() || decl.is_null() {
+            return Err("null pointer passed to vss_cl_declare_global".to_string());
+        }
+        let ctx = unsafe { &mut *ctx };
+        let decl = unsafe { &*decl };
+        let module = ctx
+            .module
+            .as_mut()
+            .ok_or_else(|| "module already finalized".to_string())?;
+        let name = unsafe { cstr_to_str(decl.name) }?;
+        if name.is_empty() {
+            return Err("global name cannot be empty".to_string());
+        }
+        if decl.align != 0 && !decl.align.is_power_of_two() {
+            return Err(format!("global '{name}' alignment {} must be a power of two", decl.align));
+        }
+        let data_id = module
+            .declare_data(name, Linkage::Export, decl.is_mut != 0, false)
+            .map_err(|e| format!("declare_data '{name}' failed: {e}"))?;
+        let mut desc = DataDescription::new();
+        desc.define_zeroinit(decl.size.max(1));
+        if decl.align > 0 {
+            desc.set_align(decl.align as u64);
+        }
+        module
+            .define_data(data_id, &desc)
+            .map_err(|e| format!("define_data '{name}' failed: {e}"))?;
+        ctx.globals.insert(name.to_string(), data_id);
+        Ok(())
+    })) {
+        Ok(Ok(())) => 1,
+        Ok(Err(e)) => {
             set_err(out_err, &e);
-            return 0;
+            0
         }
-    };
-    let data_id = match module.declare_data(name, Linkage::Export, decl.is_mut != 0, false) {
-        Ok(id) => id,
-        Err(e) => {
-            set_err(out_err, &format!("declare_data '{name}' failed: {e}"));
-            return 0;
+        Err(_) => {
+            set_err(out_err, "internal Rust panic in vss_cl_declare_global");
+            0
         }
-    };
-    let mut desc = DataDescription::new();
-    desc.define_zeroinit(decl.size.max(1));
-    if decl.align > 0 {
-        desc.set_align(decl.align as u64);
     }
-    if let Err(e) = module.define_data(data_id, &desc) {
-        set_err(out_err, &format!("define_data '{name}' failed: {e}"));
-        return 0;
-    }
-    ctx.globals.insert(name.to_string(), data_id);
-    1
 }
 
 #[no_mangle]
@@ -514,66 +526,64 @@ pub extern "C" fn vss_cl_declare_function(
     decl: *const VssClFuncDecl,
     out_err: *mut *mut c_char,
 ) -> u8 {
-    if ctx.is_null() || decl.is_null() {
-        set_err(out_err, "null pointer passed to vss_cl_declare_function");
-        return 0;
-    }
-    let ctx = unsafe { &mut *ctx };
-    let decl = unsafe { &*decl };
-    let Some(module) = ctx.module.as_mut() else {
-        set_err(out_err, "module already finalized");
-        return 0;
-    };
-    let name = match unsafe { cstr_to_str(decl.name) } {
-        Ok(s) => s,
-        Err(e) => {
-            set_err(out_err, &e);
-            return 0;
+    match catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if ctx.is_null() || decl.is_null() {
+            return Err("null pointer passed to vss_cl_declare_function".to_string());
         }
-    };
-    if ctx.funcs.contains_key(name) {
-        return 1;
-    }
+        let ctx = unsafe { &mut *ctx };
+        let decl = unsafe { &*decl };
+        let module = ctx
+            .module
+            .as_mut()
+            .ok_or_else(|| "module already finalized".to_string())?;
+        let name = unsafe { cstr_to_str(decl.name) }?;
+        if name.is_empty() {
+            return Err("function name cannot be empty".to_string());
+        }
 
-    let mut sig = module.make_signature();
-    let param_tys = if decl.param_count > 0 && !decl.param_tys.is_null() {
-        unsafe { std::slice::from_raw_parts(decl.param_tys, decl.param_count) }
-    } else {
-        &[]
-    };
-    for &pt in param_tys {
-        match map_type(pt, ctx.ptr_type) {
-            Ok(Some(cl_t)) => sig.params.push(AbiParam::new(cl_t)),
-            Ok(None) => {} // Unit param omitted
-            Err(e) => {
-                set_err(out_err, &format!("function '{name}' param: {e}"));
-                return 0;
+        let mut sig = module.make_signature();
+        let param_tys = unsafe { slice_from_raw(decl.param_tys, decl.param_count, "param_tys") }?;
+        for &pt in param_tys {
+            match map_type(pt, ctx.ptr_type) {
+                Ok(Some(cl_t)) => sig.params.push(AbiParam::new(cl_t)),
+                Ok(None) => {} // Unit param omitted
+                Err(e) => return Err(format!("function '{name}' param: {e}")),
             }
         }
-    }
-    match map_type(decl.return_ty, ctx.ptr_type) {
-        Ok(Some(cl_r)) => sig.returns.push(AbiParam::new(cl_r)),
-        Ok(None) => {}
-        Err(e) => {
-            set_err(out_err, &format!("function '{name}' return: {e}"));
-            return 0;
+        match map_type(decl.return_ty, ctx.ptr_type) {
+            Ok(Some(cl_r)) => sig.returns.push(AbiParam::new(cl_r)),
+            Ok(None) => {}
+            Err(e) => return Err(format!("function '{name}' return: {e}")),
         }
-    }
 
-    let linkage = if decl.is_external != 0 {
-        Linkage::Import
-    } else {
-        Linkage::Export
-    };
-    let func_id = match module.declare_function(name, linkage, &sig) {
-        Ok(id) => id,
-        Err(e) => {
-            set_err(out_err, &format!("declare_function '{name}' failed: {e}"));
-            return 0;
+        if let Some((_, existing_sig)) = ctx.funcs.get(name) {
+            if existing_sig != &sig {
+                return Err(format!("function '{name}' redeclared with mismatched signature"));
+            }
+            return Ok(());
         }
-    };
-    ctx.funcs.insert(name.to_string(), (func_id, sig));
-    1
+
+        let linkage = if decl.is_external != 0 {
+            Linkage::Import
+        } else {
+            Linkage::Export
+        };
+        let func_id = module
+            .declare_function(name, linkage, &sig)
+            .map_err(|e| format!("declare_function '{name}' failed: {e}"))?;
+        ctx.funcs.insert(name.to_string(), (func_id, sig));
+        Ok(())
+    })) {
+        Ok(Ok(())) => 1,
+        Ok(Err(e)) => {
+            set_err(out_err, &e);
+            0
+        }
+        Err(_) => {
+            set_err(out_err, "internal Rust panic in vss_cl_declare_function");
+            0
+        }
+    }
 }
 
 #[no_mangle]
@@ -582,67 +592,65 @@ pub extern "C" fn vss_cl_compile_function(
     fn_desc: *const VssClFunction,
     out_err: *mut *mut c_char,
 ) -> u8 {
-    if ctx.is_null() || fn_desc.is_null() {
-        set_err(out_err, "null pointer passed to vss_cl_compile_function");
-        return 0;
-    }
-    let ctx = unsafe { &mut *ctx };
-    let fn_desc = unsafe { &*fn_desc };
-
-    let name = match unsafe { cstr_to_str(fn_desc.name) } {
-        Ok(s) => s.to_string(),
-        Err(e) => {
-            set_err(out_err, &e);
-            return 0;
+    match catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if ctx.is_null() || fn_desc.is_null() {
+            return Err("null pointer passed to vss_cl_compile_function".to_string());
         }
-    };
+        let ctx = unsafe { &mut *ctx };
+        let fn_desc = unsafe { &*fn_desc };
 
-    let Some((func_id, sig)) = ctx.funcs.get(&name).cloned() else {
-        set_err(out_err, &format!("function '{name}' not declared before compilation"));
-        return 0;
-    };
-    let Some(module) = ctx.module.as_mut() else {
-        set_err(out_err, "module already finalized");
-        return 0;
-    };
-
-    ctx.codegen_ctx.func.signature = sig;
-    let locals = if fn_desc.local_count > 0 && !fn_desc.locals.is_null() {
-        unsafe { std::slice::from_raw_parts(fn_desc.locals, fn_desc.local_count) }
-    } else {
-        &[]
-    };
-    let blocks = if fn_desc.block_count > 0 && !fn_desc.blocks.is_null() {
-        unsafe { std::slice::from_raw_parts(fn_desc.blocks, fn_desc.block_count) }
-    } else {
-        &[]
-    };
-    if blocks.is_empty() {
-        set_err(out_err, &format!("function '{name}' has 0 basic blocks"));
-        return 0;
-    }
-
-    let ptr_type = ctx.ptr_type;
-    let frontend_config = module.isa().frontend_config();
-    let res: Result<(), String> = (|| {
-        let entry_idx = fn_desc.entry_bb as usize;
-        if entry_idx >= blocks.len() {
-            return Err(format!("invalid entry_bb {} in '{name}'", fn_desc.entry_bb));
+        let name = unsafe { cstr_to_str(fn_desc.name) }?.to_string();
+        if name.is_empty() {
+            return Err("function name cannot be empty".to_string());
         }
 
-        // Compute reachable blocks from entry_idx so dead join blocks with empty returns
-        // do not trigger Cranelift IR verifier errors.
-        let mut reachable = vec![false; blocks.len()];
-        let mut stack = vec![entry_idx];
-        while let Some(bi) = stack.pop() {
-            if bi >= blocks.len() || reachable[bi] {
-                continue;
+        let (func_id, sig) = ctx
+            .funcs
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("function '{name}' not declared before compilation"))?;
+        let module = ctx
+            .module
+            .as_mut()
+            .ok_or_else(|| "module already finalized".to_string())?;
+
+        let locals = unsafe { slice_from_raw(fn_desc.locals, fn_desc.local_count, "locals") }?;
+        let blocks = unsafe { slice_from_raw(fn_desc.blocks, fn_desc.block_count, "blocks") }?;
+        if blocks.is_empty() {
+            return Err(format!("function '{name}' has 0 basic blocks"));
+        }
+
+        ctx.codegen_ctx.func.signature = sig.clone();
+        let ptr_type = ctx.ptr_type;
+        let frontend_config = module.isa().frontend_config();
+        let res: Result<(), String> = (|| {
+            let entry_idx = fn_desc.entry_bb as usize;
+            if entry_idx >= blocks.len() {
+                return Err(format!("invalid entry_bb {} in '{name}'", fn_desc.entry_bb));
             }
-            reachable[bi] = true;
-            let t = &blocks[bi].term;
-            match t.kind {
-                0 | 2 => stack.push(t.target_bb as usize), // GOTO / CALL
-                1 => {
+
+            // Validate expected return type matches declared signature.
+            let expected_ret = map_type(fn_desc.return_ty, ptr_type)?;
+            let sig_ret = sig.returns.first().map(|r| r.value_type);
+            if expected_ret != sig_ret {
+                return Err(format!(
+                    "function '{name}' return_ty mismatch against declared signature"
+                ));
+            }
+
+            // Compute reachable blocks from entry_idx so dead join blocks with empty returns
+            // do not trigger Cranelift IR verifier errors.
+            let mut reachable = vec![false; blocks.len()];
+            let mut stack = vec![entry_idx];
+            while let Some(bi) = stack.pop() {
+                if bi >= blocks.len() || reachable[bi] {
+                    continue;
+                }
+                reachable[bi] = true;
+                let t = &blocks[bi].term;
+                match t.kind {
+                    0 | 2 => stack.push(t.target_bb as usize), // GOTO / CALL
+                    1 => {
                     stack.push(t.target_bb as usize);
                     stack.push(t.false_bb as usize);
                 }
@@ -764,23 +772,39 @@ pub extern "C" fn vss_cl_compile_function(
                         };
 
                         let dst = st.dest_local as usize;
+                        if dst >= locals.len() {
+                            return Err(format!("ASSIGN out-of-bounds dest_local _{dst}"));
+                        }
                         if let Some(val) = val_opt {
                             store_local(dst, val, &mut builder, &vars, &slots, &expected_tys, ptr_type)?;
                         }
                     }
                     2 => {
                         // DEREF_STORE: *ptr_local = rvalue.lhs
-                        let addr = load_local(st.dest_local as usize, &mut builder, &vars, &slots, ptr_type)?;
+                        let ptr_idx = st.dest_local as usize;
+                        let ptr_loc = locals
+                            .get(ptr_idx)
+                            .ok_or_else(|| format!("DEREF_STORE out-of-bounds local _{ptr_idx}"))?;
+                        if ptr_loc.ty != 12 {
+                            return Err(format!("DEREF_STORE local _{ptr_idx} is not a pointer type"));
+                        }
+                        let addr = load_local(ptr_idx, &mut builder, &vars, &slots, ptr_type)?;
                         if let Some(val) = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, ptr_type)? {
                             builder.ins().store(MemFlagsData::trusted(), val, addr, 0);
                         }
                     }
                     3 => {
                         // DEREF_LOAD: dst = *ptr_local (rvalue.lhs is ptr operand)
+                        if st.rvalue.lhs.ty != 12 {
+                            return Err("DEREF_LOAD operand is not a pointer type".to_string());
+                        }
                         let ptr_val = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, ptr_type)?
                             .ok_or_else(|| "deref load address cannot be Unit".to_string())?;
                         let dst = st.dest_local as usize;
-                        if vars.get(dst).and_then(|v| *v).is_some() {
+                        if dst >= locals.len() {
+                            return Err(format!("DEREF_LOAD out-of-bounds dest_local _{dst}"));
+                        }
+                        if vars[dst].is_some() {
                             let load_ty = map_type(locals[dst].ty, ptr_type)?
                                 .ok_or_else(|| "deref load dest cannot be Unit".to_string())?;
                             let loaded = builder.ins().load(load_ty, MemFlagsData::trusted(), ptr_val, 0);
@@ -818,28 +842,44 @@ pub extern "C" fn vss_cl_compile_function(
                 2 => {
                     // CALL
                     let callee_name = unsafe { cstr_to_str(term.callee) }?;
-                    let (callee_id, _) = ctx
+                    let (callee_id, callee_sig) = ctx
                         .funcs
                         .get(callee_name)
                         .cloned()
                         .ok_or_else(|| format!("undeclared callee '{callee_name}'"))?;
-                    let callee_ref = module.declare_func_in_func(callee_id, builder.func);
-                    let args_slice = if term.arg_count > 0 && !term.args.is_null() {
-                        unsafe { std::slice::from_raw_parts(term.args, term.arg_count) }
-                    } else {
-                        &[]
-                    };
+                    let args_slice = unsafe { slice_from_raw(term.args, term.arg_count, "call args") }?;
                     let mut arg_vals = Vec::with_capacity(args_slice.len());
                     for a in args_slice {
                         if let Some(av) = lower_operand(a, &mut builder, &vars, &slots, ptr_type)? {
                             arg_vals.push(av);
                         }
                     }
+                    if arg_vals.len() != callee_sig.params.len() {
+                        return Err(format!(
+                            "call to '{callee_name}' argument count mismatch: expected {}, got {}",
+                            callee_sig.params.len(),
+                            arg_vals.len()
+                        ));
+                    }
+                    for (ai, (&av, &param)) in arg_vals.iter().zip(callee_sig.params.iter()).enumerate() {
+                        let got_ty = builder.func.dfg.value_type(av);
+                        if got_ty != param.value_type {
+                            return Err(format!(
+                                "call to '{callee_name}' arg {ai} type mismatch: expected {}, got {got_ty}",
+                                param.value_type
+                            ));
+                        }
+                    }
+                    let callee_ref = module.declare_func_in_func(callee_id, builder.func);
                     let call_inst = builder.ins().call(callee_ref, &arg_vals);
                     if term.has_dest != 0 {
+                        let dst = term.dest_local as usize;
+                        if dst >= locals.len() {
+                            return Err(format!("CALL out-of-bounds dest_local _{dst}"));
+                        }
                         let results = builder.inst_results(call_inst);
                         if let Some(&r0) = results.first() {
-                            store_local(term.dest_local as usize, r0, &mut builder, &vars, &slots, &expected_tys, ptr_type)?;
+                            store_local(dst, r0, &mut builder, &vars, &slots, &expected_tys, ptr_type)?;
                         }
                     }
                     let next_bb = cl_blocks
@@ -852,7 +892,18 @@ pub extern "C" fn vss_cl_compile_function(
                     // RETURN
                     if term.has_dest != 0 {
                         if let Some(rv) = lower_operand(&term.cond_or_ret, &mut builder, &vars, &slots, ptr_type)? {
+                            let got_ty = builder.func.dfg.value_type(rv);
+                            let Some(exp_ty) = expected_ret else {
+                                return Err(format!("Unit function '{name}' cannot return a value"));
+                            };
+                            if got_ty != exp_ty {
+                                return Err(format!(
+                                    "function '{name}' return type mismatch: expected {exp_ty}, got {got_ty}"
+                                ));
+                            }
                             builder.ins().return_(&[rv]);
+                        } else if expected_ret.is_some() {
+                            return Err(format!("non-Unit function '{name}' returned Unit"));
                         } else {
                             builder.ins().return_(&[]);
                         }
@@ -880,19 +931,30 @@ pub extern "C" fn vss_cl_compile_function(
         Ok(())
     })();
 
-    if let Err(e) = res {
-        ctx.codegen_ctx.clear();
-        set_err(out_err, &e);
-        return 0;
-    }
+        if let Err(e) = res {
+            ctx.codegen_ctx.clear();
+            ctx.builder_ctx = FunctionBuilderContext::new();
+            return Err(e);
+        }
 
-    if let Err(e) = module.define_function(func_id, &mut ctx.codegen_ctx) {
+        if let Err(e) = module.define_function(func_id, &mut ctx.codegen_ctx) {
+            ctx.codegen_ctx.clear();
+            ctx.builder_ctx = FunctionBuilderContext::new();
+            return Err(format!("define_function '{name}' failed: {e}"));
+        }
         ctx.codegen_ctx.clear();
-        set_err(out_err, &format!("define_function '{name}' failed: {e}"));
-        return 0;
+        Ok(())
+    })) {
+        Ok(Ok(())) => 1,
+        Ok(Err(e)) => {
+            set_err(out_err, &e);
+            0
+        }
+        Err(_) => {
+            set_err(out_err, "internal Rust panic in vss_cl_compile_function");
+            0
+        }
     }
-    ctx.codegen_ctx.clear();
-    1
 }
 
 #[no_mangle]
@@ -901,34 +963,35 @@ pub extern "C" fn vss_cl_emit_object(
     output_path: *const c_char,
     out_err: *mut *mut c_char,
 ) -> u8 {
-    if ctx.is_null() {
-        set_err(out_err, "null context passed to vss_cl_emit_object");
-        return 0;
-    }
-    let ctx = unsafe { &mut *ctx };
-    let path = match unsafe { cstr_to_str(output_path) } {
-        Ok(s) => s,
-        Err(e) => {
+    match catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if ctx.is_null() {
+            return Err("null context passed to vss_cl_emit_object".to_string());
+        }
+        let ctx = unsafe { &mut *ctx };
+        let path = unsafe { cstr_to_str(output_path) }?;
+        if path.is_empty() {
+            return Err("output_path cannot be empty".to_string());
+        }
+        let module = ctx
+            .module
+            .take()
+            .ok_or_else(|| "object already emitted for this context".to_string())?;
+        let product = module.finish();
+        let bytes = product
+            .emit()
+            .map_err(|e| format!("object emit failed: {e}"))?;
+        File::create(path)
+            .and_then(|mut f| f.write_all(&bytes))
+            .map_err(|e| format!("failed to write object file '{path}': {e}"))?;
+        Ok(())
+    })) {
+        Ok(Ok(())) => 1,
+        Ok(Err(e)) => {
             set_err(out_err, &e);
-            return 0;
+            0
         }
-    };
-    let Some(module) = ctx.module.take() else {
-        set_err(out_err, "object already emitted for this context");
-        return 0;
-    };
-    let product = module.finish();
-    let bytes = match product.emit() {
-        Ok(b) => b,
-        Err(e) => {
-            set_err(out_err, &format!("object emit failed: {e}"));
-            return 0;
-        }
-    };
-    match File::create(path).and_then(|mut f| f.write_all(&bytes)) {
-        Ok(()) => 1,
-        Err(e) => {
-            set_err(out_err, &format!("failed to write object file '{path}': {e}"));
+        Err(_) => {
+            set_err(out_err, "internal Rust panic in vss_cl_emit_object");
             0
         }
     }
@@ -936,9 +999,81 @@ pub extern "C" fn vss_cl_emit_object(
 
 #[no_mangle]
 pub extern "C" fn vss_cl_free_string(s: *mut c_char) {
-    if !s.is_null() {
-        unsafe {
-            drop(CString::from_raw(s));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !s.is_null() {
+            unsafe {
+                drop(CString::from_raw(s));
+            }
         }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn ffi_rejects_null_and_malformed_inputs_without_panicking() {
+        let mut err: *mut c_char = ptr::null_mut();
+        assert!(vss_cl_context_create(ptr::null(), ptr::null(), 0, &mut err).is_null());
+        assert!(!err.is_null());
+        vss_cl_free_string(err);
+        err = ptr::null_mut();
+
+        let triple = CString::new("x86_64-pc-windows-msvc").unwrap();
+        let mname = CString::new("unit_test").unwrap();
+        let ctx = vss_cl_context_create(triple.as_ptr(), mname.as_ptr(), 0, &mut err);
+        assert!(!ctx.is_null());
+        assert!(err.is_null());
+
+        // Non-power-of-two alignment rejected cleanly
+        let gname = CString::new("bad_global").unwrap();
+        let gdecl = VssClGlobalDecl {
+            name: gname.as_ptr(),
+            size: 8,
+            align: 3,
+            is_mut: 0,
+        };
+        assert_eq!(vss_cl_declare_global(ctx, &gdecl, &mut err), 0);
+        assert!(!err.is_null());
+        vss_cl_free_string(err);
+        err = ptr::null_mut();
+
+        // Null param_tys with non-zero param_count rejected cleanly
+        let fname = CString::new("f").unwrap();
+        let fdecl_bad = VssClFuncDecl {
+            name: fname.as_ptr(),
+            param_tys: ptr::null(),
+            param_count: 2,
+            return_ty: 5,
+            is_external: 0,
+        };
+        assert_eq!(vss_cl_declare_function(ctx, &fdecl_bad, &mut err), 0);
+        assert!(!err.is_null());
+        vss_cl_free_string(err);
+        err = ptr::null_mut();
+
+        // Valid declare + mismatched redeclare rejected cleanly
+        let fdecl_ok = VssClFuncDecl {
+            name: fname.as_ptr(),
+            param_tys: ptr::null(),
+            param_count: 0,
+            return_ty: 5,
+            is_external: 0,
+        };
+        assert_eq!(vss_cl_declare_function(ctx, &fdecl_ok, &mut err), 1);
+        let fdecl_mismatch = VssClFuncDecl {
+            name: fname.as_ptr(),
+            param_tys: ptr::null(),
+            param_count: 0,
+            return_ty: 11,
+            is_external: 0,
+        };
+        assert_eq!(vss_cl_declare_function(ctx, &fdecl_mismatch, &mut err), 0);
+        assert!(!err.is_null());
+        vss_cl_free_string(err);
+
+        vss_cl_context_destroy(ctx);
     }
 }

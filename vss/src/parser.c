@@ -1089,7 +1089,29 @@ static VSS_Expr *parse_primary(VSS_Parser *parser) {
             }
         }
         VSS_Expr *num_expr = vss_expr_new_number(val, num_tok.line, num_tok.column);
-        if (num_expr) num_expr->is_float_literal = is_float;
+        if (num_expr) {
+            num_expr->is_float_literal = is_float;
+            if (!is_float && num_tok.length < 128) {
+                char buf[128];
+                size_t bi = 0;
+                for (size_t i = 0; i < num_tok.length && bi < sizeof(buf) - 1; i++) {
+                    if (num_tok.start[i] != '_') buf[bi++] = num_tok.start[i];
+                }
+                buf[bi] = '\0';
+                uint64_t uval = 0;
+                if (bi >= 3 && buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) {
+                    uval = strtoull(buf + 2, NULL, 2);
+                } else if (bi >= 3 && buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) {
+                    uval = strtoull(buf + 2, NULL, 8);
+                } else if (bi >= 3 && buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) {
+                    uval = strtoull(buf + 2, NULL, 16);
+                } else {
+                    uval = strtoull(buf, NULL, 10);
+                }
+                num_expr->has_int_val = true;
+                num_expr->int_val = (int64_t)uval;
+            }
+        }
         return tag_expr(num_expr, num_tok.id, num_tok.id, num_tok.id);
     }
     if (match(parser, VSS_TOKEN_STRING)) {
