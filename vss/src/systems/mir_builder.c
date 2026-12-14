@@ -437,12 +437,31 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
                                 vss_sys_type_equals(hint_type->as.generic_app.base, base_shp))
                                    ? hint_type
                                    : base_shp;
-            size_t cnt = expr->as.struct_literal.count;
-            VSS_MirOperand *ops = cnt > 0 ? (VSS_MirOperand *)malloc(cnt * sizeof(VSS_MirOperand)) : NULL;
-            for (size_t i = 0; i < cnt; i++) {
-                const char *k = expr->as.struct_literal.keys[i];
-                VSS_SysType *fhint = vss_sys_type_shape_field(&mb->tc->arena, shp, k);
-                ops[i] = lower_expr(mb, expr->as.struct_literal.values[i], fhint);
+            VSS_SysType *resolved_shp = (shp && shp->kind == VSS_SYS_TYPE_GENERIC_APP) ? shp->as.generic_app.base : shp;
+            size_t field_cnt = (resolved_shp && resolved_shp->kind == VSS_SYS_TYPE_SHAPE)
+                                   ? resolved_shp->as.shape.field_count
+                                   : expr->as.struct_literal.count;
+            VSS_MirOperand *ops = field_cnt > 0 ? (VSS_MirOperand *)calloc(field_cnt, sizeof(VSS_MirOperand)) : NULL;
+            if (resolved_shp && resolved_shp->kind == VSS_SYS_TYPE_SHAPE) {
+                for (size_t f = 0; f < field_cnt; f++) {
+                    const char *fname = resolved_shp->as.shape.fields[f].name;
+                    VSS_SysType *fhint = vss_sys_type_shape_field(&mb->tc->arena, shp, fname);
+                    VSS_Expr *val_expr = NULL;
+                    for (size_t i = 0; i < expr->as.struct_literal.count; i++) {
+                        if (strcmp(expr->as.struct_literal.keys[i], fname) == 0) {
+                            val_expr = expr->as.struct_literal.values[i];
+                            break;
+                        }
+                    }
+                    ops[f] = val_expr ? lower_expr(mb, val_expr, fhint)
+                                      : vss_mir_op_const_unit(&mb->tc->arena);
+                }
+            } else {
+                for (size_t i = 0; i < field_cnt; i++) {
+                    const char *k = expr->as.struct_literal.keys[i];
+                    VSS_SysType *fhint = vss_sys_type_shape_field(&mb->tc->arena, shp, k);
+                    ops[i] = lower_expr(mb, expr->as.struct_literal.values[i], fhint);
+                }
             }
             VSS_MirLocalId tmp = new_temp(mb, shp, expr->line, expr->column);
             VSS_MirRvalue rv;
@@ -450,7 +469,7 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
             rv.kind = VSS_MIR_RVAL_STRUCT_INIT;
             rv.as.struct_init.shape_type = shp;
             rv.as.struct_init.fields = ops;
-            rv.as.struct_init.count = cnt;
+            rv.as.struct_init.count = field_cnt;
             emit_assign_local(mb, tmp, rv, expr->line, expr->column);
             return vss_mir_op_copy_or_move(vss_mir_place_local(tmp), shp);
         }
@@ -507,11 +526,21 @@ static VSS_MirOperand lower_expr(MirBuilder *mb, VSS_Expr *expr, VSS_SysType *hi
         }
 
         case VSS_EXPR_FIELD_ACCESS: {
+            const char *fname = (expr->as.field_access.field && expr->as.field_access.field->kind == VSS_EXPR_STRING)
+                                    ? expr->as.field_access.field->as.string
+                                    : "";
+            if (expr->as.field_access.map && expr->as.field_access.map->kind == VSS_EXPR_NAME) {
+                const VSS_SysSymbol *sym = vss_type_env_lookup(&mb->tc->env, expr->as.field_access.map->as.name);
+                if (sym && sym->kind == VSS_SYM_TYPE && sym->type && sym->type->kind == VSS_SYS_TYPE_CHOICES) {
+                    for (size_t vi = 0; vi < sym->type->as.choices.variant_count; vi++) {
+                        if (strcmp(sym->type->as.choices.variants[vi].name, fname) == 0) {
+                            return vss_mir_op_const_int(sym->type, (int64_t)vi);
+                        }
+                    }
+                }
+            }
             VSS_MirOperand base = lower_expr(mb, expr->as.field_access.map, NULL);
             if (base.kind == VSS_MIR_OP_COPY || base.kind == VSS_MIR_OP_MOVE) {
-                const char *fname = (expr->as.field_access.field && expr->as.field_access.field->kind == VSS_EXPR_STRING)
-                                        ? expr->as.field_access.field->as.string
-                                        : "";
                 VSS_MirPlace p = base.as.place;
                 VSS_SysType *bt = (p.local < mb->fn->local_count) ? mb->fn->locals[p.local].type : NULL;
                 for (size_t pi = 0; pi < p.proj_count && bt; pi++) {
@@ -919,6 +948,68 @@ static void lower_stmt(MirBuilder *mb, VSS_Stmt *stmt) {
             vss_mir_place_add_deref(&target_place);
             VSS_SysType *inner_t = (ref_t && ref_t->kind == VSS_SYS_TYPE_REF) ? ref_t->as.ref.inner : NULL;
             VSS_MirOperand rhs = lower_expr(mb, stmt->as.deref_assign.value, inner_t);
+            VSS_MirStmt s;
+            memset(&s, 0, sizeof(s));
+            s.kind = VSS_MIR_STMT_ASSIGN;
+            s.line = stmt->line;
+            s.col = stmt->column;
+            s.as.assign.dest = target_place;
+            s.as.assign.rvalue.kind = VSS_MIR_RVAL_USE;
+            s.as.assign.rvalue.as.use = rhs;
+            emit_stmt(mb, s);
+            break;
+        }
+
+        case VSS_STMT_SET_FIELD: {
+            VSS_MirPlace target_place;
+            VSS_SysType *bt = NULL;
+            if (!lower_place(mb, stmt->as.set_field.map, &target_place, &bt)) {
+                mb->had_error = true;
+                break;
+            }
+            if (bt && bt->kind == VSS_SYS_TYPE_REF) {
+                vss_mir_place_add_deref(&target_place);
+                bt = bt->as.ref.inner;
+            }
+            const char *fname = (stmt->as.set_field.field && stmt->as.set_field.field->kind == VSS_EXPR_STRING)
+                                    ? stmt->as.set_field.field->as.string
+                                    : "";
+            vss_mir_place_add_field(&target_place, fname, 0);
+            VSS_SysType *ft = vss_sys_type_shape_field(&mb->tc->arena, bt, fname);
+            VSS_MirOperand rhs = lower_expr(mb, stmt->as.set_field.value, ft);
+            VSS_MirStmt s;
+            memset(&s, 0, sizeof(s));
+            s.kind = VSS_MIR_STMT_ASSIGN;
+            s.line = stmt->line;
+            s.col = stmt->column;
+            s.as.assign.dest = target_place;
+            s.as.assign.rvalue.kind = VSS_MIR_RVAL_USE;
+            s.as.assign.rvalue.as.use = rhs;
+            emit_stmt(mb, s);
+            break;
+        }
+
+        case VSS_STMT_SET_ITEM: {
+            VSS_MirPlace target_place;
+            VSS_SysType *bt = NULL;
+            if (!lower_place(mb, stmt->as.set_item.list, &target_place, &bt)) {
+                mb->had_error = true;
+                break;
+            }
+            if (bt && bt->kind == VSS_SYS_TYPE_REF) {
+                vss_mir_place_add_deref(&target_place);
+                bt = bt->as.ref.inner;
+            }
+            VSS_MirOperand idx = lower_expr(mb, stmt->as.set_item.index, mb->tc->arena.t_i64);
+            VSS_MirLocalId idx_tmp = new_temp(mb, mb->tc->arena.t_i64, stmt->line, stmt->column);
+            VSS_MirRvalue irv;
+            memset(&irv, 0, sizeof(irv));
+            irv.kind = VSS_MIR_RVAL_USE;
+            irv.as.use = idx;
+            emit_assign_local(mb, idx_tmp, irv, stmt->line, stmt->column);
+            vss_mir_place_add_index(&target_place, idx_tmp);
+            VSS_SysType *et = (bt && bt->kind == VSS_SYS_TYPE_ARRAY) ? bt->as.array.elem : NULL;
+            VSS_MirOperand rhs = lower_expr(mb, stmt->as.set_item.value, et);
             VSS_MirStmt s;
             memset(&s, 0, sizeof(s));
             s.kind = VSS_MIR_STMT_ASSIGN;

@@ -38,6 +38,7 @@ OBJS = src\ast.obj \
        src\systems\ownership.obj \
        src\systems\borrow_diag.obj \
        src\systems\borrow.obj \
+       src\systems\layout.obj \
        src\systems\backend.obj
 
 all: $(TARGET)

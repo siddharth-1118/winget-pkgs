@@ -1,35 +1,67 @@
 #include "systems/backend.h"
 
 #include "systems/cranelift_bridge.h"
+#include "systems/layout.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static bool map_sys_type(const VSS_SysType *t, VssClType *out_ty) {
+/* ---- Type Mapping ---- */
+
+static bool is_agg_type(const VSS_SysType *t) {
     if (!t) return false;
     switch (t->kind) {
-        case VSS_SYS_TYPE_UNIT: *out_ty = VSS_CL_TYPE_UNIT; return true;
-        case VSS_SYS_TYPE_BOOL: *out_ty = VSS_CL_TYPE_BOOL; return true;
-        case VSS_SYS_TYPE_I8:   *out_ty = VSS_CL_TYPE_I8;   return true;
-        case VSS_SYS_TYPE_I16:  *out_ty = VSS_CL_TYPE_I16;  return true;
-        case VSS_SYS_TYPE_I32:  *out_ty = VSS_CL_TYPE_I32;  return true;
-        case VSS_SYS_TYPE_I64:  *out_ty = VSS_CL_TYPE_I64;  return true;
-        case VSS_SYS_TYPE_U8:   *out_ty = VSS_CL_TYPE_U8;   return true;
-        case VSS_SYS_TYPE_U16:  *out_ty = VSS_CL_TYPE_U16;  return true;
-        case VSS_SYS_TYPE_U32:  *out_ty = VSS_CL_TYPE_U32;  return true;
-        case VSS_SYS_TYPE_U64:  *out_ty = VSS_CL_TYPE_U64;  return true;
-        case VSS_SYS_TYPE_F32:  *out_ty = VSS_CL_TYPE_F32;  return true;
-        case VSS_SYS_TYPE_F64:  *out_ty = VSS_CL_TYPE_F64;  return true;
+        case VSS_SYS_TYPE_TEXT:
+        case VSS_SYS_TYPE_ARRAY:
+        case VSS_SYS_TYPE_TUPLE:
+        case VSS_SYS_TYPE_SHAPE:
+            return true;
+        case VSS_SYS_TYPE_GENERIC_APP:
+            return (t->as.generic_app.base &&
+                    t->as.generic_app.base->kind == VSS_SYS_TYPE_CHOICES &&
+                    t->as.generic_app.base->as.choices.name &&
+                    strcmp(t->as.generic_app.base->as.choices.name, "Option") == 0 &&
+                    t->as.generic_app.arg_count == 1);
+        default:
+            return false;
+    }
+}
+
+static bool map_scalar_type(const VSS_SysType *t, VssClType *out_ty) {
+    if (!t) return false;
+    switch (t->kind) {
+        case VSS_SYS_TYPE_UNIT:    *out_ty = VSS_CL_TYPE_UNIT; return true;
+        case VSS_SYS_TYPE_BOOL:    *out_ty = VSS_CL_TYPE_BOOL; return true;
+        case VSS_SYS_TYPE_I8:      *out_ty = VSS_CL_TYPE_I8;   return true;
+        case VSS_SYS_TYPE_I16:     *out_ty = VSS_CL_TYPE_I16;  return true;
+        case VSS_SYS_TYPE_I32:
+        case VSS_SYS_TYPE_CHAR:    *out_ty = VSS_CL_TYPE_I32;  return true;
+        case VSS_SYS_TYPE_I64:     *out_ty = VSS_CL_TYPE_I64;  return true;
+        case VSS_SYS_TYPE_U8:      *out_ty = VSS_CL_TYPE_U8;   return true;
+        case VSS_SYS_TYPE_U16:     *out_ty = VSS_CL_TYPE_U16;  return true;
+        case VSS_SYS_TYPE_U32:
+        case VSS_SYS_TYPE_CHOICES: *out_ty = VSS_CL_TYPE_U32;  return true;
+        case VSS_SYS_TYPE_U64:     *out_ty = VSS_CL_TYPE_U64;  return true;
+        case VSS_SYS_TYPE_F32:     *out_ty = VSS_CL_TYPE_F32;  return true;
+        case VSS_SYS_TYPE_F64:     *out_ty = VSS_CL_TYPE_F64;  return true;
         case VSS_SYS_TYPE_REF: {
-            VssClType inner_ty;
-            if (!map_sys_type(t->as.ref.inner, &inner_ty)) return false;
+            VssClType dummy;
+            if (!map_scalar_type(t->as.ref.inner, &dummy) && !is_agg_type(t->as.ref.inner)) return false;
             *out_ty = VSS_CL_TYPE_PTR;
             return true;
         }
         default:
             return false;
     }
+}
+
+static bool map_abi_type(const VSS_SysType *t, VssClType *out_ty) {
+    if (is_agg_type(t)) {
+        *out_ty = VSS_CL_TYPE_PTR;
+        return true;
+    }
+    return map_scalar_type(t, out_ty);
 }
 
 static bool map_bin_op(VSS_TokenType tok, uint32_t *out_op) {
@@ -51,16 +83,559 @@ static bool map_bin_op(VSS_TokenType tok, uint32_t *out_op) {
     }
 }
 
-static bool map_operand(const VSS_MirFunction *fn,
-                        const VSS_MirOperand *op,
-                        VssClOperand *out_op,
-                        VSS_TypeDiagList *diags,
-                        int line,
-                        int col) {
+/* ---- Cranelift Backend Context ---- */
+
+typedef struct {
+    VssClContext *cl;
+    VSS_TargetConfig target;
+    uint32_t str_counter;
+    bool declared_say_i64;
+    bool declared_say_u64;
+    bool declared_say_f64;
+    bool declared_say_bool;
+    bool declared_say_text;
+    bool declared_text_from_lit;
+    bool declared_text_drop;
+} CraneliftBackendCtx;
+
+static void emit_bridge_err(VSS_TypeDiagList *diags, const char *code, int line, int col, char *err) {
+    vss_type_diag_emit(diags, code, line, col, NULL, NULL, "%s", err ? err : "Unknown Cranelift bridge error.");
+    if (err) vss_cl_free_string(err);
+}
+
+static bool ensure_ext_fn(CraneliftBackendCtx *ctx,
+                          bool *flag,
+                          const char *sym,
+                          const uint32_t *ptys,
+                          size_t pcount,
+                          uint32_t rty,
+                          VSS_TypeDiagList *diags,
+                          int line,
+                          int col) {
+    if (*flag) return true;
+    VssClFuncDecl decl = { sym, ptys, pcount, rty, 1 };
+    char *err = NULL;
+    if (!vss_cl_declare_function(ctx->cl, &decl, &err)) {
+        emit_bridge_err(diags, "E0703", line, col, err);
+        return false;
+    }
+    *flag = true;
+    return true;
+}
+
+static bool ensure_say_helper(CraneliftBackendCtx *ctx,
+                              const VSS_SysType *arg_sys_ty,
+                              VssClType arg_ty,
+                              const char **out_sym,
+                              VSS_TypeDiagList *diags,
+                              int line,
+                              int col) {
+    if (arg_sys_ty && arg_sys_ty->kind == VSS_SYS_TYPE_TEXT) {
+        uint32_t p = VSS_CL_TYPE_PTR;
+        *out_sym = "__vss_say_text";
+        return ensure_ext_fn(ctx, &ctx->declared_say_text, *out_sym, &p, 1, VSS_CL_TYPE_UNIT, diags, line, col);
+    }
+    if (arg_ty == VSS_CL_TYPE_BOOL) {
+        uint32_t p = VSS_CL_TYPE_BOOL;
+        *out_sym = "__vss_say_bool";
+        return ensure_ext_fn(ctx, &ctx->declared_say_bool, *out_sym, &p, 1, VSS_CL_TYPE_UNIT, diags, line, col);
+    }
+    if (arg_ty == VSS_CL_TYPE_F32 || arg_ty == VSS_CL_TYPE_F64) {
+        uint32_t p = VSS_CL_TYPE_F64;
+        *out_sym = "__vss_say_f64";
+        return ensure_ext_fn(ctx, &ctx->declared_say_f64, *out_sym, &p, 1, VSS_CL_TYPE_UNIT, diags, line, col);
+    }
+    if (arg_ty == VSS_CL_TYPE_U8 || arg_ty == VSS_CL_TYPE_U16 ||
+        arg_ty == VSS_CL_TYPE_U32 || arg_ty == VSS_CL_TYPE_U64) {
+        uint32_t p = VSS_CL_TYPE_U64;
+        *out_sym = "__vss_say_u64";
+        return ensure_ext_fn(ctx, &ctx->declared_say_u64, *out_sym, &p, 1, VSS_CL_TYPE_UNIT, diags, line, col);
+    }
+    if (arg_ty == VSS_CL_TYPE_I8 || arg_ty == VSS_CL_TYPE_I16 ||
+        arg_ty == VSS_CL_TYPE_I32 || arg_ty == VSS_CL_TYPE_I64) {
+        uint32_t p = VSS_CL_TYPE_I64;
+        *out_sym = "__vss_say_i64";
+        return ensure_ext_fn(ctx, &ctx->declared_say_i64, *out_sym, &p, 1, VSS_CL_TYPE_UNIT, diags, line, col);
+    }
+    vss_type_diag_emit(diags, "E0702", line, col, NULL, NULL,
+                       "Unsupported 'say' argument type in native backend.");
+    return false;
+}
+
+static bool ensure_text_from_lit(CraneliftBackendCtx *ctx, VSS_TypeDiagList *diags, int line, int col) {
+    uint32_t ptys[3] = { VSS_CL_TYPE_PTR, VSS_CL_TYPE_U64, VSS_CL_TYPE_PTR };
+    return ensure_ext_fn(ctx, &ctx->declared_text_from_lit, "__vss_text_from_literal", ptys, 3, VSS_CL_TYPE_UNIT, diags, line, col);
+}
+
+static bool ensure_text_drop(CraneliftBackendCtx *ctx, VSS_TypeDiagList *diags, int line, int col) {
+    uint32_t p = VSS_CL_TYPE_PTR;
+    return ensure_ext_fn(ctx, &ctx->declared_text_drop, "__vss_text_drop", &p, 1, VSS_CL_TYPE_UNIT, diags, line, col);
+}
+
+/* ---- Dynamic M10 Function Builder ---- */
+
+typedef struct {
+    VssClStmt *stmts;
+    size_t stmt_count;
+    size_t stmt_cap;
+    VssClTerm term;
+    bool terminated;
+} M10Block;
+
+typedef struct {
+    CraneliftBackendCtx *bctx;
+    const VSS_MirFunction *mir_fn;
+    VSS_TypeDiagList *diags;
+
+    VssClLocal *locals;
+    size_t local_count;
+    size_t local_cap;
+
+    M10Block *blocks;
+    size_t block_count;
+    size_t block_cap;
+    uint32_t curr_bb;
+
+    uint32_t *mir_to_cl_local;
+    uint32_t *mir_to_cl_bb;
+    uint32_t sret_cl_local;
+    bool has_sret;
+
+    char **str_syms;
+    size_t str_sym_count;
+    VssClOperand **arg_allocs;
+    size_t arg_alloc_count;
+} M10FnBuilder;
+
+static uint32_t m10_add_local(M10FnBuilder *b, uint32_t ty, uint8_t is_param, uint8_t needs_slot, uint32_t sz, uint32_t align) {
+    if (b->local_count >= b->local_cap) {
+        b->local_cap = b->local_cap == 0 ? 16 : b->local_cap * 2;
+        b->locals = (VssClLocal *)realloc(b->locals, b->local_cap * sizeof(VssClLocal));
+    }
+    uint32_t id = (uint32_t)b->local_count++;
+    b->locals[id].id = id;
+    b->locals[id].ty = ty;
+    b->locals[id].is_param = is_param;
+    b->locals[id].needs_stack_slot = needs_slot;
+    b->locals[id].size = sz;
+    b->locals[id].align = align;
+    return id;
+}
+
+static uint32_t m10_new_block(M10FnBuilder *b) {
+    if (b->block_count >= b->block_cap) {
+        b->block_cap = b->block_cap == 0 ? 16 : b->block_cap * 2;
+        b->blocks = (M10Block *)realloc(b->blocks, b->block_cap * sizeof(M10Block));
+    }
+    uint32_t id = (uint32_t)b->block_count++;
+    memset(&b->blocks[id], 0, sizeof(M10Block));
+    return id;
+}
+
+static void m10_emit_stmt(M10FnBuilder *b, VssClStmt s) {
+    M10Block *blk = &b->blocks[b->curr_bb];
+    if (blk->stmt_count >= blk->stmt_cap) {
+        blk->stmt_cap = blk->stmt_cap == 0 ? 16 : blk->stmt_cap * 2;
+        blk->stmts = (VssClStmt *)realloc(blk->stmts, blk->stmt_cap * sizeof(VssClStmt));
+    }
+    blk->stmts[blk->stmt_count++] = s;
+}
+
+static VssClOperand *m10_alloc_args(M10FnBuilder *b, size_t count) {
+    if (count == 0) return NULL;
+    VssClOperand *arr = (VssClOperand *)calloc(count, sizeof(VssClOperand));
+    b->arg_allocs = (VssClOperand **)realloc(b->arg_allocs, (b->arg_alloc_count + 1) * sizeof(VssClOperand *));
+    b->arg_allocs[b->arg_alloc_count++] = arr;
+    return arr;
+}
+
+static void m10_emit_call(M10FnBuilder *b,
+                          const char *callee,
+                          const VssClOperand *args,
+                          size_t arg_count,
+                          bool has_dest,
+                          uint32_t dest_local,
+                          int line,
+                          int col) {
+    uint32_t next_bb = m10_new_block(b);
+    M10Block *blk = &b->blocks[b->curr_bb];
+    memset(&blk->term, 0, sizeof(blk->term));
+    blk->term.kind = VSS_CL_TERM_CALL;
+    blk->term.callee = callee;
+    blk->term.args = args;
+    blk->term.arg_count = arg_count;
+    blk->term.has_dest = has_dest ? 1 : 0;
+    blk->term.dest_local = dest_local;
+    blk->term.target_bb = next_bb;
+    blk->term.line = line;
+    blk->term.col = col;
+    blk->terminated = true;
+    b->curr_bb = next_bb;
+}
+
+static const char *m10_intern_str(M10FnBuilder *b, const char *s, size_t *out_len) {
+    const char *txt = s ? s : "";
+    size_t len = strlen(txt);
+    if (out_len) *out_len = len;
+    char sym[64];
+    snprintf(sym, sizeof(sym), "__vss_str_%u", b->bctx->str_counter++);
+    char *dup = (char *)malloc(strlen(sym) + 1);
+    strcpy(dup, sym);
+    b->str_syms = (char **)realloc(b->str_syms, (b->str_sym_count + 1) * sizeof(char *));
+    b->str_syms[b->str_sym_count++] = dup;
+
+    VssClGlobalDecl g = { dup, len + 1, 1, 0, (const uint8_t *)txt, len + 1 };
+    char *err = NULL;
+    if (!vss_cl_declare_global(b->bctx->cl, &g, &err)) {
+        emit_bridge_err(b->diags, "E0703", 0, 0, err);
+        return NULL;
+    }
+    return dup;
+}
+
+static uint32_t m10_materialize_text_lit(M10FnBuilder *b, const char *s, int line, int col) {
+    if (!ensure_text_from_lit(b->bctx, b->diags, line, col)) return UINT32_MAX;
+    size_t len = 0;
+    const char *sym = m10_intern_str(b, s, &len);
+    if (!sym) return UINT32_MAX;
+
+    VSS_TypeLayout tl;
+    vss_layout_compute(&b->bctx->target, b->mir_fn->locals[0].type ? b->mir_fn->locals[0].type : NULL, &tl);
+    vss_layout_free(&tl);
+    /* Text layout: ptr_size + 16, align 8 */
+    size_t psz = b->bctx->target.pointer_size ? b->bctx->target.pointer_size : 8;
+    uint32_t tmp = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 1, (uint32_t)(psz + 16), 8);
+
+    VssClOperand *args = m10_alloc_args(b, 3);
+    args[0].kind = VSS_CL_OP_DATA_ADDR;
+    args[0].ty = VSS_CL_TYPE_PTR;
+    args[0].data_sym = sym;
+    args[1].kind = VSS_CL_OP_CONST_INT;
+    args[1].ty = VSS_CL_TYPE_U64;
+    args[1].int_val = (int64_t)len;
+    args[2].kind = VSS_CL_OP_LOCAL_ADDR;
+    args[2].ty = VSS_CL_TYPE_PTR;
+    args[2].local = tmp;
+
+    m10_emit_call(b, "__vss_text_from_literal", args, 3, false, 0, line, col);
+    return tmp;
+}
+
+/* Compute the address of any MIR place into a PTR local, and return its resolved VSS_SysType. */
+static bool m10_lower_place_addr(M10FnBuilder *b,
+                                 const VSS_MirPlace *p,
+                                 uint32_t *out_ptr_local,
+                                 const VSS_SysType **out_ty,
+                                 int line,
+                                 int col) {
+    if (!p || p->local >= b->mir_fn->local_count) {
+        vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL, "Invalid MIR local id in projected place.");
+        return false;
+    }
+    const VSS_SysType *cur_ty = b->mir_fn->locals[p->local].type;
+    uint32_t cl_loc = b->mir_to_cl_local[p->local];
+    uint32_t cur_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+
+    VssClStmt s0;
+    memset(&s0, 0, sizeof(s0));
+    s0.kind = VSS_CL_STMT_ASSIGN;
+    s0.dest_local = cur_ptr;
+    s0.line = line;
+    s0.col = col;
+    s0.rvalue.kind = VSS_CL_RVAL_USE;
+    if (is_agg_type(cur_ty)) {
+        s0.rvalue.lhs.kind = VSS_CL_OP_LOCAL_ADDR;
+        s0.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+        s0.rvalue.lhs.local = cl_loc;
+    } else if (cur_ty && cur_ty->kind == VSS_SYS_TYPE_REF) {
+        s0.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+        s0.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+        s0.rvalue.lhs.local = cl_loc;
+    } else {
+        s0.rvalue.kind = VSS_CL_RVAL_STACK_ADDR;
+        s0.rvalue.addr_local = cl_loc;
+        b->locals[cl_loc].needs_stack_slot = 1;
+    }
+    m10_emit_stmt(b, s0);
+
+    for (size_t i = 0; i < p->proj_count; i++) {
+        const VSS_MirProjection *pr = &p->projections[i];
+        if (pr->kind == VSS_MIR_PROJ_DEREF) {
+            if (!cur_ty || cur_ty->kind != VSS_SYS_TYPE_REF) {
+                vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL, "DEREF projection on non-reference type.");
+                return false;
+            }
+            if (i > 0) {
+                /* Nested reference: load pointer from cur_ptr */
+                uint32_t next_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+                VssClStmt ld;
+                memset(&ld, 0, sizeof(ld));
+                ld.kind = VSS_CL_STMT_ASSIGN;
+                ld.dest_local = next_ptr;
+                ld.line = line; ld.col = col;
+                ld.rvalue.kind = VSS_CL_RVAL_MEM_LOAD;
+                ld.rvalue.target_ty = VSS_CL_TYPE_PTR;
+                ld.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+                ld.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                ld.rvalue.lhs.local = cur_ptr;
+                m10_emit_stmt(b, ld);
+                cur_ptr = next_ptr;
+            }
+            cur_ty = cur_ty->as.ref.inner;
+        } else if (pr->kind == VSS_MIR_PROJ_FIELD) {
+            VSS_TypeLayout lay;
+            if (!vss_layout_compute(&b->bctx->target, cur_ty, &lay)) {
+                vss_type_diag_emit(b->diags, "E0701", line, col, NULL, NULL, "Unsupported shape/tuple layout for field projection.");
+                return false;
+            }
+            size_t fidx = 0;
+            const VSS_SysType *ft = NULL;
+            const VSS_SysType *base_shp = (cur_ty->kind == VSS_SYS_TYPE_GENERIC_APP) ? cur_ty->as.generic_app.base : cur_ty;
+            if (base_shp && base_shp->kind == VSS_SYS_TYPE_SHAPE && pr->as.field.name) {
+                bool found = false;
+                for (size_t f = 0; f < base_shp->as.shape.field_count; f++) {
+                    if (strcmp(base_shp->as.shape.fields[f].name, pr->as.field.name) == 0) {
+                        fidx = f;
+                        ft = vss_sys_type_shape_field((VSS_TypeArena *)NULL, cur_ty, pr->as.field.name);
+                        if (!ft) ft = base_shp->as.shape.fields[f].type;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    vss_layout_free(&lay);
+                    vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL, "Unknown field '%s' in MIR lowering.", pr->as.field.name);
+                    return false;
+                }
+            } else if (cur_ty->kind == VSS_SYS_TYPE_TUPLE) {
+                fidx = pr->as.field.index;
+                if (fidx >= cur_ty->as.tuple.count) {
+                    vss_layout_free(&lay);
+                    vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL, "Tuple index %zu out of bounds.", fidx);
+                    return false;
+                }
+                ft = cur_ty->as.tuple.elems[fidx];
+            } else {
+                vss_layout_free(&lay);
+                vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL, "Field projection on unsupported type.");
+                return false;
+            }
+            size_t off = lay.field_offsets[fidx];
+            vss_layout_free(&lay);
+            if (off > 0) {
+                uint32_t next_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+                VssClStmt add;
+                memset(&add, 0, sizeof(add));
+                add.kind = VSS_CL_STMT_ASSIGN;
+                add.dest_local = next_ptr;
+                add.line = line; add.col = col;
+                add.rvalue.kind = VSS_CL_RVAL_ADDR_OFFSET;
+                add.rvalue.aux_u64 = off;
+                add.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+                add.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                add.rvalue.lhs.local = cur_ptr;
+                m10_emit_stmt(b, add);
+                cur_ptr = next_ptr;
+            }
+            cur_ty = ft;
+        } else if (pr->kind == VSS_MIR_PROJ_INDEX) {
+            if (!cur_ty || cur_ty->kind != VSS_SYS_TYPE_ARRAY) {
+                vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL, "INDEX projection requires fixed-size array.");
+                return false;
+            }
+            VSS_TypeLayout lay;
+            if (!vss_layout_compute(&b->bctx->target, cur_ty, &lay)) return false;
+            VSS_MirLocalId idx_mir = pr->as.index_local;
+            if (idx_mir >= b->mir_fn->local_count) {
+                vss_layout_free(&lay);
+                return false;
+            }
+            VssClType idx_cl_ty = VSS_CL_TYPE_I64;
+            map_scalar_type(b->mir_fn->locals[idx_mir].type, &idx_cl_ty);
+
+            uint32_t next_ptr = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+            VssClStmt ix;
+            memset(&ix, 0, sizeof(ix));
+            ix.kind = VSS_CL_STMT_ASSIGN;
+            ix.dest_local = next_ptr;
+            ix.line = line; ix.col = col;
+            ix.rvalue.kind = VSS_CL_RVAL_INDEX_ADDR;
+            ix.rvalue.aux_u64 = lay.stride;
+            ix.rvalue.aux_u64_2 = cur_ty->as.array.len;
+            ix.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+            ix.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+            ix.rvalue.lhs.local = cur_ptr;
+            ix.rvalue.rhs.kind = VSS_CL_OP_COPY_LOCAL;
+            ix.rvalue.rhs.ty = idx_cl_ty;
+            ix.rvalue.rhs.local = b->mir_to_cl_local[idx_mir];
+            m10_emit_stmt(b, ix);
+            vss_layout_free(&lay);
+            cur_ptr = next_ptr;
+            cur_ty = cur_ty->as.array.elem;
+        }
+    }
+
+    *out_ptr_local = cur_ptr;
+    *out_ty = cur_ty;
+    return true;
+}
+
+static bool m10_emit_drop_at_ptr(M10FnBuilder *b,
+                                 uint32_t ptr_local,
+                                 const VSS_SysType *ty,
+                                 int line,
+                                 int col) {
+    if (!ty || !vss_layout_type_needs_drop(ty)) return true;
+
+    if (ty->kind == VSS_SYS_TYPE_TEXT) {
+        if (!ensure_text_drop(b->bctx, b->diags, line, col)) return false;
+        VssClOperand *args = m10_alloc_args(b, 1);
+        args[0].kind = VSS_CL_OP_COPY_LOCAL;
+        args[0].ty = VSS_CL_TYPE_PTR;
+        args[0].local = ptr_local;
+        m10_emit_call(b, "__vss_text_drop", args, 1, false, 0, line, col);
+        return true;
+    }
+
+    if (ty->kind == VSS_SYS_TYPE_ARRAY) {
+        VSS_TypeLayout lay;
+        if (!vss_layout_compute(&b->bctx->target, ty, &lay)) return false;
+        for (size_t i = 0; i < ty->as.array.len; i++) {
+            uint32_t ep = ptr_local;
+            if (i > 0) {
+                ep = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+                VssClStmt add;
+                memset(&add, 0, sizeof(add));
+                add.kind = VSS_CL_STMT_ASSIGN;
+                add.dest_local = ep;
+                add.line = line; add.col = col;
+                add.rvalue.kind = VSS_CL_RVAL_ADDR_OFFSET;
+                add.rvalue.aux_u64 = i * lay.stride;
+                add.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+                add.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                add.rvalue.lhs.local = ptr_local;
+                m10_emit_stmt(b, add);
+            }
+            if (!m10_emit_drop_at_ptr(b, ep, ty->as.array.elem, line, col)) {
+                vss_layout_free(&lay);
+                return false;
+            }
+        }
+        vss_layout_free(&lay);
+        return true;
+    }
+
+    if (ty->kind == VSS_SYS_TYPE_TUPLE || ty->kind == VSS_SYS_TYPE_SHAPE) {
+        if (ty->kind == VSS_SYS_TYPE_SHAPE && ty->as.shape.has_drop) {
+            vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL,
+                               "Custom 'task drop' body lowering is not yet supported in M10.");
+            return false;
+        }
+        VSS_TypeLayout lay;
+        if (!vss_layout_compute(&b->bctx->target, ty, &lay)) return false;
+        size_t cnt = (ty->kind == VSS_SYS_TYPE_TUPLE) ? ty->as.tuple.count : ty->as.shape.field_count;
+        for (size_t i = 0; i < cnt; i++) {
+            const VSS_SysType *ft = (ty->kind == VSS_SYS_TYPE_TUPLE) ? ty->as.tuple.elems[i] : ty->as.shape.fields[i].type;
+            if (!vss_layout_type_needs_drop(ft)) continue;
+            uint32_t fp = ptr_local;
+            if (lay.field_offsets[i] > 0) {
+                fp = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+                VssClStmt add;
+                memset(&add, 0, sizeof(add));
+                add.kind = VSS_CL_STMT_ASSIGN;
+                add.dest_local = fp;
+                add.line = line; add.col = col;
+                add.rvalue.kind = VSS_CL_RVAL_ADDR_OFFSET;
+                add.rvalue.aux_u64 = lay.field_offsets[i];
+                add.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+                add.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                add.rvalue.lhs.local = ptr_local;
+                m10_emit_stmt(b, add);
+            }
+            if (!m10_emit_drop_at_ptr(b, fp, ft, line, col)) {
+                vss_layout_free(&lay);
+                return false;
+            }
+        }
+        vss_layout_free(&lay);
+        return true;
+    }
+
+    if (ty->kind == VSS_SYS_TYPE_GENERIC_APP && is_agg_type(ty)) {
+        VSS_TypeLayout lay;
+        if (!vss_layout_compute(&b->bctx->target, ty, &lay)) return false;
+        uint32_t tag = m10_add_local(b, VSS_CL_TYPE_BOOL, 0, 0, 0, 0);
+        VssClStmt ld;
+        memset(&ld, 0, sizeof(ld));
+        ld.kind = VSS_CL_STMT_ASSIGN;
+        ld.dest_local = tag;
+        ld.line = line; ld.col = col;
+        ld.rvalue.kind = VSS_CL_RVAL_MEM_LOAD;
+        ld.rvalue.target_ty = VSS_CL_TYPE_BOOL;
+        ld.rvalue.aux_u64 = lay.field_offsets[0];
+        ld.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+        ld.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+        ld.rvalue.lhs.local = ptr_local;
+        m10_emit_stmt(b, ld);
+
+        uint32_t drop_bb = m10_new_block(b);
+        uint32_t cont_bb = m10_new_block(b);
+        M10Block *cur = &b->blocks[b->curr_bb];
+        memset(&cur->term, 0, sizeof(cur->term));
+        cur->term.kind = VSS_CL_TERM_SWITCH_BOOL;
+        cur->term.target_bb = drop_bb;
+        cur->term.false_bb = cont_bb;
+        cur->term.cond_or_ret.kind = VSS_CL_OP_COPY_LOCAL;
+        cur->term.cond_or_ret.ty = VSS_CL_TYPE_BOOL;
+        cur->term.cond_or_ret.local = tag;
+        cur->terminated = true;
+
+        b->curr_bb = drop_bb;
+        uint32_t pp = m10_add_local(b, VSS_CL_TYPE_PTR, 0, 0, 0, 0);
+        VssClStmt add;
+        memset(&add, 0, sizeof(add));
+        add.kind = VSS_CL_STMT_ASSIGN;
+        add.dest_local = pp;
+        add.line = line; add.col = col;
+        add.rvalue.kind = VSS_CL_RVAL_ADDR_OFFSET;
+        add.rvalue.aux_u64 = lay.field_offsets[1];
+        add.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+        add.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+        add.rvalue.lhs.local = ptr_local;
+        m10_emit_stmt(b, add);
+
+        if (!m10_emit_drop_at_ptr(b, pp, ty->as.generic_app.args[0], line, col)) {
+            vss_layout_free(&lay);
+            return false;
+        }
+        M10Block *db = &b->blocks[b->curr_bb];
+        memset(&db->term, 0, sizeof(db->term));
+        db->term.kind = VSS_CL_TERM_GOTO;
+        db->term.target_bb = cont_bb;
+        db->terminated = true;
+
+        b->curr_bb = cont_bb;
+        vss_layout_free(&lay);
+        return true;
+    }
+
+    vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL,
+                       "Unsupported non-trivial DROP type in M10 backend.");
+    return false;
+}
+
+/* Lower a MIR operand to a VssClOperand (materializing projected loads or Text literals if needed). */
+static bool m10_lower_operand(M10FnBuilder *b,
+                              const VSS_MirOperand *op,
+                              VssClOperand *out_op,
+                              const VSS_SysType **out_sys_ty,
+                              int line,
+                              int col) {
     memset(out_op, 0, sizeof(*out_op));
     if (!op) return false;
     if (op->kind == VSS_MIR_OP_CONST) {
         const VSS_MirConstant *c = &op->as.constant;
+        if (out_sys_ty) *out_sys_ty = c->type;
         switch (c->kind) {
             case VSS_MIR_CONST_UNIT:
                 out_op->kind = VSS_CL_OP_CONST_UNIT;
@@ -73,9 +648,8 @@ static bool map_operand(const VSS_MirFunction *fn,
                 return true;
             case VSS_MIR_CONST_INT: {
                 VssClType ct = VSS_CL_TYPE_I64;
-                if (c->type && !map_sys_type(c->type, &ct)) {
-                    vss_type_diag_emit(diags, "E0701", line, col, NULL, NULL,
-                                       "Unsupported integer constant type in M9 native backend.");
+                if (c->type && !map_scalar_type(c->type, &ct)) {
+                    vss_type_diag_emit(b->diags, "E0701", line, col, NULL, NULL, "Unsupported integer constant type.");
                     return false;
                 }
                 out_op->kind = VSS_CL_OP_CONST_INT;
@@ -85,9 +659,8 @@ static bool map_operand(const VSS_MirFunction *fn,
             }
             case VSS_MIR_CONST_FLOAT: {
                 VssClType ft = VSS_CL_TYPE_F64;
-                if (c->type && !map_sys_type(c->type, &ft)) {
-                    vss_type_diag_emit(diags, "E0701", line, col, NULL, NULL,
-                                       "Unsupported float constant type in M9 native backend.");
+                if (c->type && !map_scalar_type(c->type, &ft)) {
+                    vss_type_diag_emit(b->diags, "E0701", line, col, NULL, NULL, "Unsupported float constant type.");
                     return false;
                 }
                 out_op->kind = VSS_CL_OP_CONST_FLOAT;
@@ -95,103 +668,137 @@ static bool map_operand(const VSS_MirFunction *fn,
                 out_op->float_val = c->val.f64;
                 return true;
             }
-            case VSS_MIR_CONST_TEXT:
-                vss_type_diag_emit(diags, "E0702", line, col, NULL, NULL,
-                                   "Unsupported MIR constant 'CONST_TEXT' in M9 native backend.");
-                return false;
+            case VSS_MIR_CONST_TEXT: {
+                uint32_t tmp = m10_materialize_text_lit(b, c->val.text, line, col);
+                if (tmp == UINT32_MAX) return false;
+                out_op->kind = VSS_CL_OP_LOCAL_ADDR;
+                out_op->ty = VSS_CL_TYPE_PTR;
+                out_op->local = tmp;
+                return true;
+            }
         }
     }
 
     const VSS_MirPlace *p = &op->as.place;
-    if (p->local >= fn->local_count) {
-        vss_type_diag_emit(diags, "E0702", line, col, NULL, NULL,
-                           "Invalid MIR local id %u in M9 native backend.", p->local);
+    if (p->local >= b->mir_fn->local_count) {
+        vss_type_diag_emit(b->diags, "E0702", line, col, NULL, NULL, "Invalid MIR local id %u.", p->local);
         return false;
     }
-    if (p->proj_count > 0) {
-        vss_type_diag_emit(diags, "E0702", line, col, NULL, NULL,
-                           "Unsupported projected operand on '%s' in M9 native backend.",
-                           fn->locals[p->local].name ? fn->locals[p->local].name : "_");
+    const VSS_SysType *lt_sys = b->mir_fn->locals[p->local].type;
+    if (p->proj_count == 0) {
+        if (out_sys_ty) *out_sys_ty = lt_sys;
+        if (is_agg_type(lt_sys)) {
+            out_op->kind = VSS_CL_OP_LOCAL_ADDR;
+            out_op->ty = VSS_CL_TYPE_PTR;
+            out_op->local = b->mir_to_cl_local[p->local];
+            return true;
+        }
+        VssClType ct = VSS_CL_TYPE_UNIT;
+        if (!map_scalar_type(lt_sys, &ct)) {
+            vss_type_diag_emit(b->diags, "E0701", line, col, NULL, NULL, "Unsupported local type in native backend.");
+            return false;
+        }
+        out_op->kind = (op->kind == VSS_MIR_OP_MOVE) ? VSS_CL_OP_MOVE_LOCAL : VSS_CL_OP_COPY_LOCAL;
+        out_op->ty = ct;
+        out_op->local = b->mir_to_cl_local[p->local];
+        return true;
+    }
+
+    /* Projected operand */
+    uint32_t addr_loc = 0;
+    const VSS_SysType *res_ty = NULL;
+    if (!m10_lower_place_addr(b, p, &addr_loc, &res_ty, line, col)) return false;
+    if (out_sys_ty) *out_sys_ty = res_ty;
+
+    if (is_agg_type(res_ty)) {
+        out_op->kind = VSS_CL_OP_COPY_LOCAL;
+        out_op->ty = VSS_CL_TYPE_PTR;
+        out_op->local = addr_loc;
+        return true;
+    }
+
+    VssClType sc_ty = VSS_CL_TYPE_UNIT;
+    if (!map_scalar_type(res_ty, &sc_ty)) {
+        vss_type_diag_emit(b->diags, "E0701", line, col, NULL, NULL, "Unsupported projected value type.");
         return false;
     }
-    VssClType lt = VSS_CL_TYPE_UNIT;
-    if (!map_sys_type(fn->locals[p->local].type, &lt)) {
-        char tbuf[128];
-        vss_sys_type_to_string(fn->locals[p->local].type, tbuf, sizeof(tbuf));
-        vss_type_diag_emit(diags, "E0701", line, col, NULL, NULL,
-                           "Unsupported local type '%s' for '%s' in M9 native backend.",
-                           tbuf, fn->locals[p->local].name ? fn->locals[p->local].name : "_");
-        return false;
-    }
-    out_op->kind = (op->kind == VSS_MIR_OP_MOVE) ? VSS_CL_OP_MOVE_LOCAL : VSS_CL_OP_COPY_LOCAL;
-    out_op->ty = lt;
-    out_op->local = p->local;
+    uint32_t tmp = m10_add_local(b, sc_ty, 0, 0, 0, 0);
+    VssClStmt ld;
+    memset(&ld, 0, sizeof(ld));
+    ld.kind = VSS_CL_STMT_ASSIGN;
+    ld.dest_local = tmp;
+    ld.line = line; ld.col = col;
+    ld.rvalue.kind = VSS_CL_RVAL_MEM_LOAD;
+    ld.rvalue.target_ty = sc_ty;
+    ld.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+    ld.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+    ld.rvalue.lhs.local = addr_loc;
+    m10_emit_stmt(b, ld);
+
+    out_op->kind = VSS_CL_OP_COPY_LOCAL;
+    out_op->ty = sc_ty;
+    out_op->local = tmp;
     return true;
 }
 
-/* ---- Cranelift Backend Implementation ---- */
+/* Store a MIR operand into destination address (or stack slot) at dst_off; zeroes source if moved non-Copy. */
+static bool m10_store_mir_operand_to_addr(M10FnBuilder *b,
+                                          uint32_t dst_local,
+                                          bool dst_is_slot,
+                                          size_t dst_off,
+                                          const VSS_SysType *dst_ty,
+                                          const VSS_MirOperand *src_op,
+                                          int line,
+                                          int col) {
+    VssClOperand cl_src;
+    const VSS_SysType *src_ty = NULL;
+    if (!m10_lower_operand(b, src_op, &cl_src, &src_ty, line, col)) return false;
+    const VSS_SysType *eff_ty = dst_ty ? dst_ty : src_ty;
 
-typedef struct {
-    VssClContext *cl;
-    bool declared_say_i64;
-    bool declared_say_u64;
-    bool declared_say_f64;
-    bool declared_say_bool;
-} CraneliftBackendCtx;
+    if (is_agg_type(eff_ty)) {
+        VSS_TypeLayout lay;
+        if (!vss_layout_compute(&b->bctx->target, eff_ty, &lay)) return false;
+        VssClStmt cp;
+        memset(&cp, 0, sizeof(cp));
+        cp.kind = VSS_CL_STMT_MEM_COPY;
+        cp.dest_local = dst_local;
+        cp.line = line; cp.col = col;
+        cp.rvalue.target_ty = dst_is_slot ? 1 : 0;
+        cp.rvalue.aux_u64 = lay.size;
+        cp.rvalue.aux_u64_2 = dst_off;
+        cp.rvalue.lhs = cl_src;
+        m10_emit_stmt(b, cp);
 
-static void emit_bridge_err(VSS_TypeDiagList *diags, const char *code, int line, int col, char *err) {
-    vss_type_diag_emit(diags, code, line, col, NULL, NULL, "%s", err ? err : "Unknown Cranelift bridge error.");
-    if (err) vss_cl_free_string(err);
-}
-
-static bool ensure_say_helper(CraneliftBackendCtx *ctx,
-                              VssClType arg_ty,
-                              const char **out_sym,
-                              VSS_TypeDiagList *diags,
-                              int line,
-                              int col) {
-    bool *flag = NULL;
-    const char *sym = NULL;
-    uint32_t pty = arg_ty;
-
-    if (arg_ty == VSS_CL_TYPE_BOOL) {
-        sym = "__vss_say_bool";
-        flag = &ctx->declared_say_bool;
-    } else if (arg_ty == VSS_CL_TYPE_F32 || arg_ty == VSS_CL_TYPE_F64) {
-        sym = "__vss_say_f64";
-        pty = VSS_CL_TYPE_F64;
-        flag = &ctx->declared_say_f64;
-    } else if (arg_ty == VSS_CL_TYPE_U8 || arg_ty == VSS_CL_TYPE_U16 ||
-               arg_ty == VSS_CL_TYPE_U32 || arg_ty == VSS_CL_TYPE_U64) {
-        sym = "__vss_say_u64";
-        pty = VSS_CL_TYPE_U64;
-        flag = &ctx->declared_say_u64;
-    } else if (arg_ty == VSS_CL_TYPE_I8 || arg_ty == VSS_CL_TYPE_I16 ||
-               arg_ty == VSS_CL_TYPE_I32 || arg_ty == VSS_CL_TYPE_I64) {
-        sym = "__vss_say_i64";
-        pty = VSS_CL_TYPE_I64;
-        flag = &ctx->declared_say_i64;
-    } else {
-        vss_type_diag_emit(diags, "E0702", line, col, NULL, NULL,
-                           "Unsupported 'say' argument type in M9 native backend.");
-        return false;
-    }
-
-    if (!*flag) {
-        VssClFuncDecl decl;
-        decl.name = sym;
-        decl.param_tys = &pty;
-        decl.param_count = 1;
-        decl.return_ty = VSS_CL_TYPE_UNIT;
-        decl.is_external = 1;
-        char *err = NULL;
-        if (!vss_cl_declare_function(ctx->cl, &decl, &err)) {
-            emit_bridge_err(diags, "E0703", line, col, err);
-            return false;
+        /* Zero source on MOVE of a drop-bearing aggregate to prevent double-free! */
+        if (src_op->kind == VSS_MIR_OP_MOVE && vss_layout_type_needs_drop(eff_ty)) {
+            VssClStmt zr;
+            memset(&zr, 0, sizeof(zr));
+            zr.kind = VSS_CL_STMT_MEM_ZERO;
+            zr.line = line; zr.col = col;
+            zr.rvalue.aux_u64 = lay.size;
+            zr.rvalue.aux_u64_2 = 0;
+            if (src_op->as.place.proj_count == 0) {
+                zr.dest_local = b->mir_to_cl_local[src_op->as.place.local];
+                zr.rvalue.target_ty = 1;
+            } else {
+                zr.dest_local = cl_src.local;
+                zr.rvalue.target_ty = 0;
+            }
+            m10_emit_stmt(b, zr);
         }
-        *flag = true;
+        vss_layout_free(&lay);
+        return true;
     }
-    *out_sym = sym;
+
+    VssClStmt st;
+    memset(&st, 0, sizeof(st));
+    st.kind = VSS_CL_STMT_MEM_STORE;
+    st.dest_local = dst_local;
+    st.line = line; st.col = col;
+    st.rvalue.target_ty = dst_is_slot ? 1 : 0;
+    st.rvalue.aux_u64 = dst_off;
+    st.rvalue.lhs = cl_src;
+    m10_emit_stmt(b, st);
     return true;
 }
 
@@ -207,6 +814,7 @@ static bool cl_backend_init(const VSS_TargetConfig *target,
     }
     CraneliftBackendCtx *bctx = (CraneliftBackendCtx *)calloc(1, sizeof(CraneliftBackendCtx));
     bctx->cl = cl;
+    bctx->target = *target;
     *out_ctx = bctx;
     return true;
 }
@@ -218,7 +826,7 @@ static bool cl_backend_declare_global(void *raw_ctx,
                                       bool is_mut,
                                       VSS_TypeDiagList *diags) {
     CraneliftBackendCtx *bctx = (CraneliftBackendCtx *)raw_ctx;
-    VssClGlobalDecl decl = { name, size, align, is_mut ? 1 : 0 };
+    VssClGlobalDecl decl = { name, size, align, is_mut ? 1 : 0, NULL, 0 };
     char *err = NULL;
     if (!vss_cl_declare_global(bctx->cl, &decl, &err)) {
         emit_bridge_err(diags, "E0703", 0, 0, err);
@@ -231,10 +839,14 @@ static bool cl_backend_declare_function(void *raw_ctx,
                                         const VSS_BackendFuncSig *sig,
                                         VSS_TypeDiagList *diags) {
     CraneliftBackendCtx *bctx = (CraneliftBackendCtx *)raw_ctx;
-    uint32_t *ptys = sig->param_count > 0 ? (uint32_t *)calloc(sig->param_count, sizeof(uint32_t)) : NULL;
+    bool sret = is_agg_type(sig->return_type);
+    size_t total_params = sig->param_count + (sret ? 1 : 0);
+    uint32_t *ptys = total_params > 0 ? (uint32_t *)calloc(total_params, sizeof(uint32_t)) : NULL;
+    size_t pi = 0;
+    if (sret) ptys[pi++] = VSS_CL_TYPE_PTR;
     for (size_t i = 0; i < sig->param_count; i++) {
         VssClType pt = VSS_CL_TYPE_UNIT;
-        if (!map_sys_type(sig->param_types[i], &pt)) {
+        if (!map_abi_type(sig->param_types[i], &pt)) {
             char tbuf[128];
             vss_sys_type_to_string(sig->param_types[i], tbuf, sizeof(tbuf));
             vss_type_diag_emit(diags, "E0701", 0, 0, NULL, NULL,
@@ -242,10 +854,10 @@ static bool cl_backend_declare_function(void *raw_ctx,
             free(ptys);
             return false;
         }
-        ptys[i] = pt;
+        ptys[pi++] = pt;
     }
     VssClType rty = VSS_CL_TYPE_UNIT;
-    if (!map_sys_type(sig->return_type, &rty)) {
+    if (!sret && !map_abi_type(sig->return_type, &rty)) {
         char tbuf[128];
         vss_sys_type_to_string(sig->return_type, tbuf, sizeof(tbuf));
         vss_type_diag_emit(diags, "E0701", 0, 0, NULL, NULL,
@@ -254,13 +866,7 @@ static bool cl_backend_declare_function(void *raw_ctx,
         return false;
     }
 
-    VssClFuncDecl decl = {
-        sig->name,
-        ptys,
-        sig->param_count,
-        rty,
-        sig->is_external ? 1 : 0
-    };
+    VssClFuncDecl decl = { sig->name, ptys, total_params, rty, sig->is_external ? 1 : 0 };
     char *err = NULL;
     bool ok = vss_cl_declare_function(bctx->cl, &decl, &err) != 0;
     free(ptys);
@@ -272,64 +878,97 @@ static bool cl_backend_compile_function(void *raw_ctx,
                                         const VSS_MirFunction *fn,
                                         VSS_TypeDiagList *diags) {
     CraneliftBackendCtx *bctx = (CraneliftBackendCtx *)raw_ctx;
-    VssClType ret_ty = VSS_CL_TYPE_UNIT;
-    if (!map_sys_type(fn->return_type, &ret_ty)) {
-        vss_type_diag_emit(diags, "E0701", fn->line, fn->col, NULL, NULL,
-                           "Unsupported return type in function '%s'.", fn->name);
+    if (!fn || !fn->name || fn->block_count == 0) {
+        vss_type_diag_emit(diags, "E0702", 0, 0, NULL, NULL, "Malformed MIR function.");
         return false;
     }
 
-    VssClLocal *cl_locals = fn->local_count > 0 ? (VssClLocal *)calloc(fn->local_count, sizeof(VssClLocal)) : NULL;
-    for (size_t i = 0; i < fn->local_count; i++) {
-        VssClType lt = VSS_CL_TYPE_UNIT;
-        if (!map_sys_type(fn->locals[i].type, &lt)) {
-            char tbuf[128];
-            vss_sys_type_to_string(fn->locals[i].type, tbuf, sizeof(tbuf));
-            vss_type_diag_emit(diags, "E0701", fn->locals[i].decl_line, fn->locals[i].decl_col, NULL, NULL,
-                               "Unsupported local type '%s' for '%s' in M9 native backend.",
-                               tbuf, fn->locals[i].name ? fn->locals[i].name : "_");
-            free(cl_locals);
-            return false;
-        }
-        cl_locals[i].id = fn->locals[i].id;
-        cl_locals[i].ty = lt;
-        cl_locals[i].is_param = fn->locals[i].is_param ? 1 : 0;
-        cl_locals[i].needs_stack_slot = 0;
+    M10FnBuilder b;
+    memset(&b, 0, sizeof(b));
+    b.bctx = bctx;
+    b.mir_fn = fn;
+    b.diags = diags;
+    b.has_sret = is_agg_type(fn->return_type);
+    b.mir_to_cl_local = fn->local_count > 0 ? (uint32_t *)calloc(fn->local_count, sizeof(uint32_t)) : NULL;
+    b.mir_to_cl_bb = (uint32_t *)calloc(fn->block_count, sizeof(uint32_t));
+
+    for (size_t i = 0; i < fn->block_count; i++) {
+        b.mir_to_cl_bb[i] = m10_new_block(&b);
     }
 
-    VssClBlock *cl_blocks = fn->block_count > 0 ? (VssClBlock *)calloc(fn->block_count, sizeof(VssClBlock)) : NULL;
-    VssClOperand **call_arg_allocs = fn->block_count > 0 ? (VssClOperand **)calloc(fn->block_count, sizeof(VssClOperand *)) : NULL;
+    if (b.has_sret) {
+        b.sret_cl_local = m10_add_local(&b, VSS_CL_TYPE_PTR, 1, 0, 0, 0);
+    }
+
     bool ok = true;
+    for (size_t i = 0; i < fn->local_count && ok; i++) {
+        const VSS_SysType *lt = fn->locals[i].type;
+        if (is_agg_type(lt)) {
+            VSS_TypeLayout lay;
+            if (!vss_layout_compute(&bctx->target, lt, &lay)) {
+                ok = false;
+                break;
+            }
+            if (fn->locals[i].is_param) {
+                /* Param arrives as ptr; copy into a local stack slot in entry block */
+                uint32_t p_ptr = m10_add_local(&b, VSS_CL_TYPE_PTR, 1, 0, 0, 0);
+                uint32_t slot_loc = m10_add_local(&b, VSS_CL_TYPE_PTR, 0, 1, (uint32_t)lay.size, (uint32_t)lay.align);
+                b.mir_to_cl_local[i] = slot_loc;
+                b.curr_bb = b.mir_to_cl_bb[fn->entry_bb];
+                VssClStmt cp;
+                memset(&cp, 0, sizeof(cp));
+                cp.kind = VSS_CL_STMT_MEM_COPY;
+                cp.dest_local = slot_loc;
+                cp.rvalue.target_ty = 1;
+                cp.rvalue.aux_u64 = lay.size;
+                cp.rvalue.aux_u64_2 = 0;
+                cp.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+                cp.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                cp.rvalue.lhs.local = p_ptr;
+                m10_emit_stmt(&b, cp);
+            } else {
+                b.mir_to_cl_local[i] = m10_add_local(&b, VSS_CL_TYPE_PTR, 0, 1, (uint32_t)lay.size, (uint32_t)lay.align);
+            }
+            vss_layout_free(&lay);
+        } else {
+            VssClType ct = VSS_CL_TYPE_UNIT;
+            if (!map_scalar_type(lt, &ct)) {
+                char tbuf[128];
+                vss_sys_type_to_string(lt, tbuf, sizeof(tbuf));
+                vss_type_diag_emit(diags, "E0701", fn->locals[i].decl_line, fn->locals[i].decl_col, NULL, NULL,
+                                   "Unsupported local type '%s' for '%s' in native backend.",
+                                   tbuf, fn->locals[i].name ? fn->locals[i].name : "_");
+                ok = false;
+                break;
+            }
+            b.mir_to_cl_local[i] = m10_add_local(&b, ct, fn->locals[i].is_param ? 1 : 0, 0, 0, 0);
+        }
+    }
 
-    for (size_t b = 0; b < fn->block_count && ok; b++) {
-        const VSS_MirBasicBlock *bb = &fn->blocks[b];
-        cl_blocks[b].id = bb->id;
-        cl_blocks[b].stmt_count = bb->stmt_count;
-        cl_blocks[b].stmts = bb->stmt_count > 0 ? (VssClStmt *)calloc(bb->stmt_count, sizeof(VssClStmt)) : NULL;
-        VssClStmt *out_stmts = (VssClStmt *)cl_blocks[b].stmts;
+    for (size_t bi = 0; bi < fn->block_count && ok; bi++) {
+        const VSS_MirBasicBlock *bb = &fn->blocks[bi];
+        b.curr_bb = b.mir_to_cl_bb[bi];
 
-        for (size_t s = 0; s < bb->stmt_count && ok; s++) {
-            const VSS_MirStmt *st = &bb->stmts[s];
-            out_stmts[s].line = st->line;
-            out_stmts[s].col = st->col;
-
+        for (size_t si = 0; si < bb->stmt_count && ok; si++) {
+            const VSS_MirStmt *st = &bb->stmts[si];
             switch (st->kind) {
                 case VSS_MIR_STMT_STORAGE_LIVE:
                 case VSS_MIR_STMT_STORAGE_DEAD:
                 case VSS_MIR_STMT_NOP:
-                    out_stmts[s].kind = VSS_CL_STMT_NOP;
                     break;
 
                 case VSS_MIR_STMT_DROP: {
-                    VSS_MirLocalId lid = st->as.drop.place.local;
-                    VssClType dummy;
-                    if (st->as.drop.place.proj_count > 0 || lid >= fn->local_count ||
-                        !map_sys_type(fn->locals[lid].type, &dummy)) {
-                        vss_type_diag_emit(diags, "E0702", st->line, st->col, NULL, NULL,
-                                           "Unsupported MIR DROP instruction in M9 native backend.");
-                        ok = false;
-                    } else {
-                        out_stmts[s].kind = VSS_CL_STMT_NOP;
+                    const VSS_MirPlace *dp = &st->as.drop.place;
+                    if (dp->local >= fn->local_count) { ok = false; break; }
+                    const VSS_SysType *dt = fn->locals[dp->local].type;
+                    if (vss_layout_type_needs_drop(dt) || dp->proj_count > 0) {
+                        if (dp->proj_count == 0 && !vss_layout_type_needs_drop(dt)) break;
+                        uint32_t dptr = 0;
+                        const VSS_SysType *rty = NULL;
+                        if (!m10_lower_place_addr(&b, dp, &dptr, &rty, st->line, st->col) ||
+                            !m10_emit_drop_at_ptr(&b, dptr, rty, st->line, st->col)) {
+                            ok = false;
+                        }
                     }
                     break;
                 }
@@ -338,96 +977,183 @@ static bool cl_backend_compile_function(void *raw_ctx,
                     const VSS_MirPlace *dst = &st->as.assign.dest;
                     const VSS_MirRvalue *rv = &st->as.assign.rvalue;
 
-                    if (dst->proj_count == 1 && dst->projections[0].kind == VSS_MIR_PROJ_DEREF &&
-                        rv->kind == VSS_MIR_RVAL_USE) {
-                        out_stmts[s].kind = VSS_CL_STMT_DEREF_STORE;
-                        out_stmts[s].dest_local = dst->local;
-                        if (!map_operand(fn, &rv->as.use, &out_stmts[s].rvalue.lhs, diags, st->line, st->col)) {
+                    if (dst->proj_count > 0) {
+                        uint32_t dptr = 0;
+                        const VSS_SysType *dty = NULL;
+                        if (!m10_lower_place_addr(&b, dst, &dptr, &dty, st->line, st->col)) { ok = false; break; }
+                        if (rv->kind != VSS_MIR_RVAL_USE) {
+                            vss_type_diag_emit(diags, "E0702", st->line, st->col, NULL, NULL,
+                                               "Projected assignment requires USE rvalue in M10 backend.");
+                            ok = false;
+                            break;
+                        }
+                        if (!m10_store_mir_operand_to_addr(&b, dptr, false, 0, dty, &rv->as.use, st->line, st->col)) {
                             ok = false;
                         }
                         break;
                     }
-                    if (dst->proj_count > 0) {
-                        vss_type_diag_emit(diags, "E0702", st->line, st->col, NULL, NULL,
-                                           "Unsupported projected assignment destination in M9 native backend.");
-                        ok = false;
-                        break;
-                    }
 
-                    out_stmts[s].dest_local = dst->local;
-                    if (rv->kind == VSS_MIR_RVAL_USE &&
-                        (rv->as.use.kind == VSS_MIR_OP_COPY || rv->as.use.kind == VSS_MIR_OP_MOVE) &&
-                        rv->as.use.as.place.proj_count == 1 &&
-                        rv->as.use.as.place.projections[0].kind == VSS_MIR_PROJ_DEREF) {
-                        out_stmts[s].kind = VSS_CL_STMT_DEREF_LOAD;
-                        out_stmts[s].rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
-                        out_stmts[s].rvalue.lhs.ty = VSS_CL_TYPE_PTR;
-                        out_stmts[s].rvalue.lhs.local = rv->as.use.as.place.local;
-                        break;
-                    }
+                    if (dst->local >= fn->local_count) { ok = false; break; }
+                    const VSS_SysType *dst_ty = fn->locals[dst->local].type;
+                    uint32_t cl_dst = b.mir_to_cl_local[dst->local];
 
-                    out_stmts[s].kind = VSS_CL_STMT_ASSIGN;
                     switch (rv->kind) {
                         case VSS_MIR_RVAL_USE:
-                            out_stmts[s].rvalue.kind = VSS_CL_RVAL_USE;
-                            if (!map_operand(fn, &rv->as.use, &out_stmts[s].rvalue.lhs, diags, st->line, st->col)) ok = false;
-                            break;
-                        case VSS_MIR_RVAL_BINARY:
-                            out_stmts[s].rvalue.kind = VSS_CL_RVAL_BINARY;
-                            if (!map_bin_op(rv->as.binary.op, &out_stmts[s].rvalue.op)) {
-                                vss_type_diag_emit(diags, "E0702", st->line, st->col, NULL, NULL,
-                                                   "Unsupported MIR binary operator in M9 native backend.");
-                                ok = false;
-                            } else if (!map_operand(fn, &rv->as.binary.left, &out_stmts[s].rvalue.lhs, diags, st->line, st->col) ||
-                                       !map_operand(fn, &rv->as.binary.right, &out_stmts[s].rvalue.rhs, diags, st->line, st->col)) {
-                                ok = false;
+                            if (is_agg_type(dst_ty)) {
+                                if (!m10_store_mir_operand_to_addr(&b, cl_dst, true, 0, dst_ty, &rv->as.use, st->line, st->col)) ok = false;
+                            } else {
+                                VssClOperand lop;
+                                if (!m10_lower_operand(&b, &rv->as.use, &lop, NULL, st->line, st->col)) { ok = false; break; }
+                                VssClStmt as;
+                                memset(&as, 0, sizeof(as));
+                                as.kind = VSS_CL_STMT_ASSIGN;
+                                as.dest_local = cl_dst;
+                                as.line = st->line; as.col = st->col;
+                                as.rvalue.kind = VSS_CL_RVAL_USE;
+                                as.rvalue.lhs = lop;
+                                m10_emit_stmt(&b, as);
                             }
                             break;
-                        case VSS_MIR_RVAL_UNARY:
-                            out_stmts[s].rvalue.kind = VSS_CL_RVAL_UNARY;
-                            if (rv->as.unary.op == VSS_TOKEN_MINUS) out_stmts[s].rvalue.op = VSS_CL_UN_NEG;
-                            else if (rv->as.unary.op == VSS_TOKEN_NOT) out_stmts[s].rvalue.op = VSS_CL_UN_NOT;
-                            else {
-                                vss_type_diag_emit(diags, "E0702", st->line, st->col, NULL, NULL,
-                                                   "Unsupported MIR unary operator in M9 native backend.");
-                                ok = false;
-                                break;
+
+                        case VSS_MIR_RVAL_BINARY: {
+                            VssClOperand l, r;
+                            uint32_t bop = 0;
+                            if (!map_bin_op(rv->as.binary.op, &bop)) {
+                                vss_type_diag_emit(diags, "E0702", st->line, st->col, NULL, NULL, "Unsupported MIR binary op.");
+                                ok = false; break;
                             }
-                            if (!map_operand(fn, &rv->as.unary.operand, &out_stmts[s].rvalue.lhs, diags, st->line, st->col)) ok = false;
-                            break;
-                        case VSS_MIR_RVAL_CAST: {
-                            VssClType tty = VSS_CL_TYPE_I64;
-                            if (!map_sys_type(rv->as.cast.target_type, &tty)) {
-                                vss_type_diag_emit(diags, "E0701", st->line, st->col, NULL, NULL,
-                                                   "Unsupported cast target type in M9 native backend.");
-                                ok = false;
-                                break;
+                            if (!m10_lower_operand(&b, &rv->as.binary.left, &l, NULL, st->line, st->col) ||
+                                !m10_lower_operand(&b, &rv->as.binary.right, &r, NULL, st->line, st->col)) {
+                                ok = false; break;
                             }
-                            out_stmts[s].rvalue.kind = VSS_CL_RVAL_CAST;
-                            out_stmts[s].rvalue.target_ty = tty;
-                            if (!map_operand(fn, &rv->as.cast.operand, &out_stmts[s].rvalue.lhs, diags, st->line, st->col)) ok = false;
+                            VssClStmt as;
+                            memset(&as, 0, sizeof(as));
+                            as.kind = VSS_CL_STMT_ASSIGN;
+                            as.dest_local = cl_dst;
+                            as.line = st->line; as.col = st->col;
+                            as.rvalue.kind = VSS_CL_RVAL_BINARY;
+                            as.rvalue.op = bop;
+                            as.rvalue.lhs = l;
+                            as.rvalue.rhs = r;
+                            m10_emit_stmt(&b, as);
                             break;
                         }
-                        case VSS_MIR_RVAL_REF:
-                            if (rv->as.ref.place.proj_count > 0 || rv->as.ref.place.local >= fn->local_count) {
-                                vss_type_diag_emit(diags, "E0702", st->line, st->col, NULL, NULL,
-                                                   "Unsupported projected borrow in M9 native backend.");
-                                ok = false;
-                                break;
+
+                        case VSS_MIR_RVAL_UNARY: {
+                            VssClOperand v;
+                            if (!m10_lower_operand(&b, &rv->as.unary.operand, &v, NULL, st->line, st->col)) { ok = false; break; }
+                            VssClStmt as;
+                            memset(&as, 0, sizeof(as));
+                            as.kind = VSS_CL_STMT_ASSIGN;
+                            as.dest_local = cl_dst;
+                            as.line = st->line; as.col = st->col;
+                            as.rvalue.kind = VSS_CL_RVAL_UNARY;
+                            if (rv->as.unary.op == VSS_TOKEN_MINUS) as.rvalue.op = VSS_CL_UN_NEG;
+                            else if (rv->as.unary.op == VSS_TOKEN_NOT) as.rvalue.op = VSS_CL_UN_NOT;
+                            else { ok = false; break; }
+                            as.rvalue.lhs = v;
+                            m10_emit_stmt(&b, as);
+                            break;
+                        }
+
+                        case VSS_MIR_RVAL_CAST: {
+                            VssClType tty = VSS_CL_TYPE_I64;
+                            if (!map_scalar_type(rv->as.cast.target_type, &tty)) {
+                                vss_type_diag_emit(diags, "E0701", st->line, st->col, NULL, NULL, "Unsupported cast target type.");
+                                ok = false; break;
                             }
-                            cl_locals[rv->as.ref.place.local].needs_stack_slot = 1;
-                            out_stmts[s].rvalue.kind = VSS_CL_RVAL_STACK_ADDR;
-                            out_stmts[s].rvalue.addr_local = rv->as.ref.place.local;
+                            VssClOperand v;
+                            if (!m10_lower_operand(&b, &rv->as.cast.operand, &v, NULL, st->line, st->col)) { ok = false; break; }
+                            VssClStmt as;
+                            memset(&as, 0, sizeof(as));
+                            as.kind = VSS_CL_STMT_ASSIGN;
+                            as.dest_local = cl_dst;
+                            as.line = st->line; as.col = st->col;
+                            as.rvalue.kind = VSS_CL_RVAL_CAST;
+                            as.rvalue.target_ty = tty;
+                            as.rvalue.lhs = v;
+                            m10_emit_stmt(&b, as);
                             break;
-                        case VSS_MIR_RVAL_ARRAY:
+                        }
+
+                        case VSS_MIR_RVAL_REF: {
+                            uint32_t addr_loc = 0;
+                            const VSS_SysType *rty = NULL;
+                            if (!m10_lower_place_addr(&b, &rv->as.ref.place, &addr_loc, &rty, st->line, st->col)) {
+                                ok = false; break;
+                            }
+                            VssClStmt as;
+                            memset(&as, 0, sizeof(as));
+                            as.kind = VSS_CL_STMT_ASSIGN;
+                            as.dest_local = cl_dst;
+                            as.line = st->line; as.col = st->col;
+                            as.rvalue.kind = VSS_CL_RVAL_USE;
+                            as.rvalue.lhs.kind = VSS_CL_OP_COPY_LOCAL;
+                            as.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                            as.rvalue.lhs.local = addr_loc;
+                            m10_emit_stmt(&b, as);
+                            break;
+                        }
+
+                        case VSS_MIR_RVAL_ARRAY: {
+                            VSS_TypeLayout lay;
+                            if (!vss_layout_compute(&bctx->target, dst_ty, &lay)) { ok = false; break; }
+                            for (size_t e = 0; e < rv->as.aggregate.count && ok; e++) {
+                                if (!m10_store_mir_operand_to_addr(&b, cl_dst, true, e * lay.stride,
+                                                                   dst_ty->as.array.elem, &rv->as.aggregate.elems[e],
+                                                                   st->line, st->col)) {
+                                    ok = false;
+                                }
+                            }
+                            vss_layout_free(&lay);
+                            break;
+                        }
+
                         case VSS_MIR_RVAL_TUPLE:
-                        case VSS_MIR_RVAL_STRUCT_INIT:
-                        case VSS_MIR_RVAL_OPTION_SOME:
-                            vss_type_diag_emit(diags, "E0702", st->line, st->col, NULL, NULL,
-                                               "Unsupported aggregate MIR rvalue (kind=%d) in M9 native backend.",
-                                               (int)rv->kind);
-                            ok = false;
+                        case VSS_MIR_RVAL_STRUCT_INIT: {
+                            const VSS_SysType *agg_ty = (rv->kind == VSS_MIR_RVAL_STRUCT_INIT) ? rv->as.struct_init.shape_type : dst_ty;
+                            const VSS_MirOperand *fops = (rv->kind == VSS_MIR_RVAL_STRUCT_INIT) ? rv->as.struct_init.fields : rv->as.aggregate.elems;
+                            size_t fcnt = (rv->kind == VSS_MIR_RVAL_STRUCT_INIT) ? rv->as.struct_init.count : rv->as.aggregate.count;
+                            VSS_TypeLayout lay;
+                            if (!vss_layout_compute(&bctx->target, agg_ty, &lay)) { ok = false; break; }
+                            for (size_t f = 0; f < fcnt && f < lay.field_count && ok; f++) {
+                                const VSS_SysType *ft = (agg_ty->kind == VSS_SYS_TYPE_TUPLE)
+                                                            ? agg_ty->as.tuple.elems[f]
+                                                            : agg_ty->as.shape.fields[f].type;
+                                if (!m10_store_mir_operand_to_addr(&b, cl_dst, true, lay.field_offsets[f],
+                                                                   ft, &fops[f], st->line, st->col)) {
+                                    ok = false;
+                                }
+                            }
+                            vss_layout_free(&lay);
                             break;
+                        }
+
+                        case VSS_MIR_RVAL_OPTION_SOME: {
+                            VSS_TypeLayout lay;
+                            if (!vss_layout_compute(&bctx->target, dst_ty, &lay)) { ok = false; break; }
+                            /* Tag = 1 */
+                            VssClStmt tag_st;
+                            memset(&tag_st, 0, sizeof(tag_st));
+                            tag_st.kind = VSS_CL_STMT_MEM_STORE;
+                            tag_st.dest_local = cl_dst;
+                            tag_st.line = st->line; tag_st.col = st->col;
+                            tag_st.rvalue.target_ty = 1;
+                            tag_st.rvalue.aux_u64 = lay.field_offsets[0];
+                            tag_st.rvalue.lhs.kind = VSS_CL_OP_CONST_BOOL;
+                            tag_st.rvalue.lhs.ty = VSS_CL_TYPE_BOOL;
+                            tag_st.rvalue.lhs.bool_val = 1;
+                            m10_emit_stmt(&b, tag_st);
+
+                            const VSS_SysType *inner_ty = dst_ty->as.generic_app.args[0];
+                            if (!m10_store_mir_operand_to_addr(&b, cl_dst, true, lay.field_offsets[1],
+                                                               inner_ty, &rv->as.option_some.inner,
+                                                               st->line, st->col)) {
+                                ok = false;
+                            }
+                            vss_layout_free(&lay);
+                            break;
+                        }
                     }
                     break;
                 }
@@ -436,93 +1162,199 @@ static bool cl_backend_compile_function(void *raw_ctx,
 
         if (!ok) break;
         const VSS_MirTerminator *t = &bb->terminator;
-        cl_blocks[b].term.line = t->line;
-        cl_blocks[b].term.col = t->col;
+        M10Block *cur = &b.blocks[b.curr_bb];
+        cur->term.line = t->line;
+        cur->term.col = t->col;
 
         switch (t->kind) {
             case VSS_MIR_TERM_GOTO:
-                cl_blocks[b].term.kind = VSS_CL_TERM_GOTO;
-                cl_blocks[b].term.target_bb = t->as.goto_term.target;
+                cur->term.kind = VSS_CL_TERM_GOTO;
+                cur->term.target_bb = b.mir_to_cl_bb[t->as.goto_term.target];
+                cur->terminated = true;
                 break;
-            case VSS_MIR_TERM_SWITCH_BOOL:
-                cl_blocks[b].term.kind = VSS_CL_TERM_SWITCH_BOOL;
-                cl_blocks[b].term.target_bb = t->as.switch_bool.true_bb;
-                cl_blocks[b].term.false_bb = t->as.switch_bool.false_bb;
-                if (!map_operand(fn, &t->as.switch_bool.cond, &cl_blocks[b].term.cond_or_ret, diags, t->line, t->col)) ok = false;
+
+            case VSS_MIR_TERM_SWITCH_BOOL: {
+                VssClOperand cond;
+                if (!m10_lower_operand(&b, &t->as.switch_bool.cond, &cond, NULL, t->line, t->col)) { ok = false; break; }
+                cur = &b.blocks[b.curr_bb];
+                cur->term.kind = VSS_CL_TERM_SWITCH_BOOL;
+                cur->term.target_bb = b.mir_to_cl_bb[t->as.switch_bool.true_bb];
+                cur->term.false_bb = b.mir_to_cl_bb[t->as.switch_bool.false_bb];
+                cur->term.cond_or_ret = cond;
+                cur->terminated = true;
                 break;
+            }
+
             case VSS_MIR_TERM_CALL: {
-                cl_blocks[b].term.kind = VSS_CL_TERM_CALL;
-                cl_blocks[b].term.target_bb = t->as.call.next_bb;
-                cl_blocks[b].term.has_dest = t->as.call.has_dest ? 1 : 0;
-                cl_blocks[b].term.dest_local = t->as.call.dest.local;
-                cl_blocks[b].term.arg_count = t->as.call.arg_count;
-                if (t->as.call.arg_count > 0) {
-                    call_arg_allocs[b] = (VssClOperand *)calloc(t->as.call.arg_count, sizeof(VssClOperand));
-                    for (size_t a = 0; a < t->as.call.arg_count && ok; a++) {
-                        if (!map_operand(fn, &t->as.call.args[a], &call_arg_allocs[b][a], diags, t->line, t->col)) ok = false;
-                    }
-                    cl_blocks[b].term.args = call_arg_allocs[b];
-                }
-                if (ok && t->as.call.callee && strcmp(t->as.call.callee, "__say") == 0) {
+                bool is_say = (t->as.call.callee && strcmp(t->as.call.callee, "__say") == 0);
+                if (is_say) {
                     if (t->as.call.arg_count != 1) {
-                        vss_type_diag_emit(diags, "E0702", t->line, t->col, NULL, NULL,
-                                           "Unsupported '__say' arity %zu in M9 native backend.", t->as.call.arg_count);
-                        ok = false;
-                    } else {
-                        const char *say_sym = NULL;
-                        if (!ensure_say_helper(bctx, (VssClType)call_arg_allocs[b][0].ty, &say_sym, diags, t->line, t->col)) {
-                            ok = false;
-                        } else {
-                            cl_blocks[b].term.callee = say_sym;
+                        vss_type_diag_emit(diags, "E0702", t->line, t->col, NULL, NULL, "Unsupported '__say' arity.");
+                        ok = false; break;
+                    }
+                    VssClOperand a0;
+                    const VSS_SysType *a0_sys = NULL;
+                    if (!m10_lower_operand(&b, &t->as.call.args[0], &a0, &a0_sys, t->line, t->col)) { ok = false; break; }
+                    const char *say_sym = NULL;
+                    if (!ensure_say_helper(bctx, a0_sys, (VssClType)a0.ty, &say_sym, diags, t->line, t->col)) { ok = false; break; }
+                    VssClOperand *args = m10_alloc_args(&b, 1);
+                    args[0] = a0;
+                    cur = &b.blocks[b.curr_bb];
+                    cur->term.kind = VSS_CL_TERM_CALL;
+                    cur->term.callee = say_sym;
+                    cur->term.args = args;
+                    cur->term.arg_count = 1;
+                    cur->term.has_dest = 0;
+                    cur->term.target_bb = b.mir_to_cl_bb[t->as.call.next_bb];
+                    cur->terminated = true;
+                    break;
+                }
+
+                bool call_sret = (t->as.call.has_dest && t->as.call.dest.local < fn->local_count &&
+                                  is_agg_type(fn->locals[t->as.call.dest.local].type));
+                size_t total_args = t->as.call.arg_count + (call_sret ? 1 : 0);
+                VssClOperand *args = m10_alloc_args(&b, total_args);
+                size_t ai = 0;
+                if (call_sret) {
+                    args[ai].kind = VSS_CL_OP_LOCAL_ADDR;
+                    args[ai].ty = VSS_CL_TYPE_PTR;
+                    args[ai].local = b.mir_to_cl_local[t->as.call.dest.local];
+                    ai++;
+                }
+                for (size_t k = 0; k < t->as.call.arg_count && ok; k++) {
+                    if (!m10_lower_operand(&b, &t->as.call.args[k], &args[ai++], NULL, t->line, t->col)) ok = false;
+                }
+                if (!ok) break;
+                uint32_t post_call_bb = m10_new_block(&b);
+                cur = &b.blocks[b.curr_bb];
+                cur->term.kind = VSS_CL_TERM_CALL;
+                cur->term.callee = t->as.call.callee;
+                cur->term.args = args;
+                cur->term.arg_count = total_args;
+                cur->term.has_dest = (!call_sret && t->as.call.has_dest) ? 1 : 0;
+                if (cur->term.has_dest) cur->term.dest_local = b.mir_to_cl_local[t->as.call.dest.local];
+                cur->term.target_bb = post_call_bb;
+                cur->terminated = true;
+
+                b.curr_bb = post_call_bb;
+                for (size_t k = 0; k < t->as.call.arg_count; k++) {
+                    const VSS_MirOperand *aop = &t->as.call.args[k];
+                    if (aop->kind == VSS_MIR_OP_MOVE && aop->as.place.proj_count == 0 &&
+                        aop->as.place.local < fn->local_count) {
+                        const VSS_SysType *at = fn->locals[aop->as.place.local].type;
+                        if (is_agg_type(at) && vss_layout_type_needs_drop(at)) {
+                            VSS_TypeLayout lay;
+                            vss_layout_compute(&bctx->target, at, &lay);
+                            VssClStmt zr;
+                            memset(&zr, 0, sizeof(zr));
+                            zr.kind = VSS_CL_STMT_MEM_ZERO;
+                            zr.dest_local = b.mir_to_cl_local[aop->as.place.local];
+                            zr.rvalue.target_ty = 1;
+                            zr.rvalue.aux_u64 = lay.size;
+                            m10_emit_stmt(&b, zr);
+                            vss_layout_free(&lay);
                         }
                     }
+                }
+                cur = &b.blocks[b.curr_bb];
+                cur->term.kind = VSS_CL_TERM_GOTO;
+                cur->term.target_bb = b.mir_to_cl_bb[t->as.call.next_bb];
+                cur->terminated = true;
+                break;
+            }
+
+            case VSS_MIR_TERM_RETURN: {
+                if (b.has_sret) {
+                    if (t->as.ret.has_value) {
+                        if (!m10_store_mir_operand_to_addr(&b, b.sret_cl_local, false, 0,
+                                                           fn->return_type, &t->as.ret.value,
+                                                           t->line, t->col)) {
+                            ok = false; break;
+                        }
+                    } else if (fn->return_local < fn->local_count) {
+                        VSS_TypeLayout lay;
+                        vss_layout_compute(&bctx->target, fn->return_type, &lay);
+                        VssClStmt cp;
+                        memset(&cp, 0, sizeof(cp));
+                        cp.kind = VSS_CL_STMT_MEM_COPY;
+                        cp.dest_local = b.sret_cl_local;
+                        cp.rvalue.target_ty = 0;
+                        cp.rvalue.aux_u64 = lay.size;
+                        cp.rvalue.lhs.kind = VSS_CL_OP_LOCAL_ADDR;
+                        cp.rvalue.lhs.ty = VSS_CL_TYPE_PTR;
+                        cp.rvalue.lhs.local = b.mir_to_cl_local[fn->return_local];
+                        m10_emit_stmt(&b, cp);
+                        vss_layout_free(&lay);
+                    }
+                    cur = &b.blocks[b.curr_bb];
+                    cur->term.kind = VSS_CL_TERM_RETURN;
+                    cur->term.has_dest = 0;
+                    cur->terminated = true;
                 } else {
-                    cl_blocks[b].term.callee = t->as.call.callee;
+                    if (t->as.ret.has_value) {
+                        VssClOperand rv;
+                        if (!m10_lower_operand(&b, &t->as.ret.value, &rv, NULL, t->line, t->col)) { ok = false; break; }
+                        cur = &b.blocks[b.curr_bb];
+                        cur->term.cond_or_ret = rv;
+                        cur->term.has_dest = 1;
+                    } else {
+                        cur->term.has_dest = 0;
+                    }
+                    cur->term.kind = VSS_CL_TERM_RETURN;
+                    cur->terminated = true;
                 }
                 break;
             }
-            case VSS_MIR_TERM_RETURN:
-                cl_blocks[b].term.kind = VSS_CL_TERM_RETURN;
-                cl_blocks[b].term.has_dest = t->as.ret.has_value ? 1 : 0;
-                if (t->as.ret.has_value) {
-                    if (!map_operand(fn, &t->as.ret.value, &cl_blocks[b].term.cond_or_ret, diags, t->line, t->col)) ok = false;
-                }
-                break;
+
             case VSS_MIR_TERM_UNREACHABLE:
-                cl_blocks[b].term.kind = VSS_CL_TERM_UNREACHABLE;
+                cur->term.kind = VSS_CL_TERM_UNREACHABLE;
+                cur->terminated = true;
                 break;
+
             case VSS_MIR_TERM_NONE:
                 vss_type_diag_emit(diags, "E0702", t->line, t->col, NULL, NULL,
-                                   "Incomplete basic block terminator (TERM_NONE) in M9 native backend.");
+                                   "Incomplete basic block terminator (TERM_NONE).");
                 ok = false;
                 break;
         }
     }
 
     if (ok) {
+        VssClBlock *cl_blocks = (VssClBlock *)calloc(b.block_count, sizeof(VssClBlock));
+        for (size_t i = 0; i < b.block_count; i++) {
+            cl_blocks[i].id = (uint32_t)i;
+            cl_blocks[i].stmts = b.blocks[i].stmts;
+            cl_blocks[i].stmt_count = b.blocks[i].stmt_count;
+            cl_blocks[i].term = b.blocks[i].term;
+        }
+        VssClType ret_cl = VSS_CL_TYPE_UNIT;
+        if (!b.has_sret) map_abi_type(fn->return_type, &ret_cl);
         VssClFunction cl_fn = {
             fn->name,
-            ret_ty,
-            cl_locals,
-            fn->local_count,
+            ret_cl,
+            b.locals,
+            b.local_count,
             cl_blocks,
-            fn->block_count,
-            fn->entry_bb
+            b.block_count,
+            b.mir_to_cl_bb[fn->entry_bb]
         };
         char *err = NULL;
         if (!vss_cl_compile_function(bctx->cl, &cl_fn, &err)) {
             emit_bridge_err(diags, "E0703", fn->line, fn->col, err);
             ok = false;
         }
+        free(cl_blocks);
     }
 
-    for (size_t b = 0; b < fn->block_count; b++) {
-        free((void *)cl_blocks[b].stmts);
-        free(call_arg_allocs[b]);
-    }
-    free(call_arg_allocs);
-    free(cl_blocks);
-    free(cl_locals);
+    for (size_t i = 0; i < b.block_count; i++) free(b.blocks[i].stmts);
+    free(b.blocks);
+    free(b.locals);
+    free(b.mir_to_cl_local);
+    free(b.mir_to_cl_bb);
+    for (size_t i = 0; i < b.str_sym_count; i++) free(b.str_syms[i]);
+    free(b.str_syms);
+    for (size_t i = 0; i < b.arg_alloc_count; i++) free(b.arg_allocs[i]);
+    free(b.arg_allocs);
     return ok;
 }
 
@@ -671,7 +1503,6 @@ bool vss_backend_compile_program(const VSS_MirProgram *prog,
     }
 
     bool ok = true;
-    /* Pass 1: Declare all functions in the module so mutual/forward calls resolve. */
     for (size_t i = 0; i < prog->func_count && ok; i++) {
         const VSS_MirFunction *fn = prog->functions[i];
         size_t param_count = 0;
@@ -690,7 +1521,6 @@ bool vss_backend_compile_program(const VSS_MirProgram *prog,
         free((void *)ptypes);
     }
 
-    /* Pass 2: Compile every MIR function. */
     for (size_t i = 0; i < prog->func_count && ok; i++) {
         if (opts->verbose) {
             fprintf(stderr, "[%s] compiling function '%s' (%zu blocks, %zu locals)\n",

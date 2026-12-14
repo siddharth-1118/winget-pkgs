@@ -44,16 +44,19 @@ typedef enum {
     VSS_CL_OP_CONST_INT = 2,
     VSS_CL_OP_CONST_FLOAT = 3,
     VSS_CL_OP_COPY_LOCAL = 4,
-    VSS_CL_OP_MOVE_LOCAL = 5
+    VSS_CL_OP_MOVE_LOCAL = 5,
+    VSS_CL_OP_LOCAL_ADDR = 6,
+    VSS_CL_OP_DATA_ADDR = 7
 } VssClOperandKind;
 
 typedef struct {
     uint32_t kind;   /* VssClOperandKind */
     uint32_t ty;     /* VssClType */
-    uint32_t local;  /* local id when COPY_LOCAL / MOVE_LOCAL */
+    uint32_t local;  /* local id when COPY_LOCAL / MOVE_LOCAL / LOCAL_ADDR */
     uint8_t bool_val;
     int64_t int_val;
     double float_val;
+    const char *data_sym; /* symbol name for DATA_ADDR */
 } VssClOperand;
 
 typedef enum {
@@ -82,23 +85,31 @@ typedef enum {
     VSS_CL_RVAL_BINARY = 1,
     VSS_CL_RVAL_UNARY = 2,
     VSS_CL_RVAL_CAST = 3,
-    VSS_CL_RVAL_STACK_ADDR = 4
+    VSS_CL_RVAL_STACK_ADDR = 4,
+    VSS_CL_RVAL_MEM_LOAD = 5,
+    VSS_CL_RVAL_INDEX_ADDR = 6,
+    VSS_CL_RVAL_ADDR_OFFSET = 7
 } VssClRvalueKind;
 
 typedef struct {
     uint32_t kind;        /* VssClRvalueKind */
     uint32_t op;          /* VssClBinOp / VssClUnOp */
-    uint32_t target_ty;   /* VssClType for CAST */
+    uint32_t target_ty;   /* VssClType for CAST / MEM_LOAD */
     uint32_t addr_local;  /* local id for STACK_ADDR */
-    VssClOperand lhs;     /* also operand for USE / UNARY / CAST */
-    VssClOperand rhs;     /* for BINARY */
+    uint64_t aux_u64;     /* byte offset / stride / size */
+    uint64_t aux_u64_2;   /* array length / secondary offset */
+    VssClOperand lhs;     /* also operand for USE / UNARY / CAST / MEM_LOAD / ADDR */
+    VssClOperand rhs;     /* for BINARY / INDEX_ADDR (index) */
 } VssClRvalue;
 
 typedef enum {
     VSS_CL_STMT_ASSIGN = 0,
     VSS_CL_STMT_NOP = 1,
     VSS_CL_STMT_DEREF_STORE = 2,
-    VSS_CL_STMT_DEREF_LOAD = 3
+    VSS_CL_STMT_DEREF_LOAD = 3,
+    VSS_CL_STMT_MEM_STORE = 4,
+    VSS_CL_STMT_MEM_COPY = 5,
+    VSS_CL_STMT_MEM_ZERO = 6
 } VssClStmtKind;
 
 typedef struct {
@@ -143,6 +154,8 @@ typedef struct {
     uint32_t ty;          /* VssClType */
     uint8_t is_param;
     uint8_t needs_stack_slot;
+    uint32_t size;        /* explicit stack slot byte size (0 = scalar default) */
+    uint32_t align;       /* explicit stack slot alignment (0 = scalar default) */
 } VssClLocal;
 
 typedef struct {
@@ -168,6 +181,8 @@ typedef struct {
     size_t size;
     size_t align;
     uint8_t is_mut;
+    const uint8_t *init_data; /* optional static rodata bytes */
+    size_t init_len;
 } VssClGlobalDecl;
 
 const char *vss_cl_version(void);

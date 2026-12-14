@@ -30,6 +30,7 @@ pub struct VssClOperand {
     pub bool_val: u8,
     pub int_val: i64,
     pub float_val: f64,
+    pub data_sym: *const c_char,
 }
 
 #[repr(C)]
@@ -39,6 +40,8 @@ pub struct VssClRvalue {
     pub op: u32,
     pub target_ty: u32,
     pub addr_local: u32,
+    pub aux_u64: u64,
+    pub aux_u64_2: u64,
     pub lhs: VssClOperand,
     pub rhs: VssClOperand,
 }
@@ -84,6 +87,8 @@ pub struct VssClLocal {
     pub ty: u32,
     pub is_param: u8,
     pub needs_stack_slot: u8,
+    pub size: u32,
+    pub align: u32,
 }
 
 #[repr(C)]
@@ -112,6 +117,8 @@ pub struct VssClGlobalDecl {
     pub size: usize,
     pub align: usize,
     pub is_mut: u8,
+    pub init_data: *const u8,
+    pub init_len: usize,
 }
 
 pub struct VssClContext {
@@ -238,6 +245,8 @@ fn lower_operand(
     builder: &mut FunctionBuilder,
     vars: &[Option<Variable>],
     slots: &[Option<(StackSlot, Type)>],
+    globals: &HashMap<String, DataId>,
+    module: &mut ObjectModule,
     ptr_type: Type,
 ) -> Result<Option<Value>, String> {
     match op.kind {
@@ -254,6 +263,24 @@ fn lower_operand(
             _ => Err(format!("invalid float constant type {}", op.ty)),
         },
         4 | 5 => Ok(Some(load_local(op.local as usize, builder, vars, slots, ptr_type)?)),
+        6 => {
+            // LOCAL_ADDR
+            let idx = op.local as usize;
+            let (slot, _) = slots
+                .get(idx)
+                .and_then(|s| *s)
+                .ok_or_else(|| format!("LOCAL_ADDR references local _{idx} without stack slot"))?;
+            Ok(Some(builder.ins().stack_addr(ptr_type, slot, 0)))
+        }
+        7 => {
+            // DATA_ADDR
+            let sym = unsafe { cstr_to_str(op.data_sym) }?;
+            let &data_id = globals
+                .get(sym)
+                .ok_or_else(|| format!("DATA_ADDR references undeclared global '{sym}'"))?;
+            let gv = module.declare_data_in_func(data_id, builder.func);
+            Ok(Some(builder.ins().symbol_value(ptr_type, gv)))
+        }
         other => Err(format!("unsupported VssClOperandKind {other}")),
     }
 }
@@ -494,11 +521,21 @@ pub extern "C" fn vss_cl_declare_global(
         if decl.align != 0 && !decl.align.is_power_of_two() {
             return Err(format!("global '{name}' alignment {} must be a power of two", decl.align));
         }
+        let linkage = if decl.is_mut != 0 || decl.init_data.is_null() {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
         let data_id = module
-            .declare_data(name, Linkage::Export, decl.is_mut != 0, false)
+            .declare_data(name, linkage, decl.is_mut != 0, false)
             .map_err(|e| format!("declare_data '{name}' failed: {e}"))?;
         let mut desc = DataDescription::new();
-        desc.define_zeroinit(decl.size.max(1));
+        if !decl.init_data.is_null() && decl.init_len > 0 {
+            let bytes = unsafe { slice_from_raw(decl.init_data, decl.init_len, "init_data") }?;
+            desc.define(bytes.to_vec().into_boxed_slice());
+        } else {
+            desc.define_zeroinit(decl.size.max(1));
+        }
         if decl.align > 0 {
             desc.set_align(decl.align as u64);
         }
@@ -680,11 +717,16 @@ pub extern "C" fn vss_cl_compile_function(
                 vars[i] = Some(var);
                 expected_tys[i] = Some(cl_ty);
                 if loc.needs_stack_slot != 0 {
-                    let sz = cl_ty.bytes();
+                    let sz = if loc.size > 0 { loc.size } else { cl_ty.bytes() };
+                    let align_shift = if loc.align > 1 && loc.align.is_power_of_two() {
+                        loc.align.trailing_zeros() as u8
+                    } else {
+                        0
+                    };
                     let slot = builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         sz,
-                        0,
+                        align_shift,
                     ));
                     slots[i] = Some((slot, cl_ty));
                 }
@@ -710,11 +752,7 @@ pub extern "C" fn vss_cl_compile_function(
             if bidx != entry_idx {
                 builder.switch_to_block(cur_cl_bb);
             }
-            let stmts = if bb.stmt_count > 0 && !bb.stmts.is_null() {
-                unsafe { std::slice::from_raw_parts(bb.stmts, bb.stmt_count) }
-            } else {
-                &[]
-            };
+            let stmts = unsafe { slice_from_raw(bb.stmts, bb.stmt_count, "stmts") }?;
 
             for st in stmts {
                 match st.kind {
@@ -722,16 +760,16 @@ pub extern "C" fn vss_cl_compile_function(
                     0 => {
                         // ASSIGN
                         let val_opt: Option<Value> = match st.rvalue.kind {
-                            0 => lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, ptr_type)?,
+                            0 => lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?,
                             1 => {
-                                let l = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, ptr_type)?
+                                let l = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
                                     .ok_or_else(|| "binary lhs cannot be Unit".to_string())?;
-                                let r = lower_operand(&st.rvalue.rhs, &mut builder, &vars, &slots, ptr_type)?
+                                let r = lower_operand(&st.rvalue.rhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
                                     .ok_or_else(|| "binary rhs cannot be Unit".to_string())?;
                                 Some(lower_binary(st.rvalue.op, st.rvalue.lhs.ty, l, r, &mut builder)?)
                             }
                             2 => {
-                                let v = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, ptr_type)?
+                                let v = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
                                     .ok_or_else(|| "unary operand cannot be Unit".to_string())?;
                                 match st.rvalue.op {
                                     0 => {
@@ -749,7 +787,7 @@ pub extern "C" fn vss_cl_compile_function(
                                 }
                             }
                             3 => {
-                                let v = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, ptr_type)?
+                                let v = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
                                     .ok_or_else(|| "cast operand cannot be Unit".to_string())?;
                                 Some(lower_cast(
                                     st.rvalue.lhs.ty,
@@ -767,6 +805,51 @@ pub extern "C" fn vss_cl_compile_function(
                                     .and_then(|s| *s)
                                     .ok_or_else(|| format!("missing stack slot for local _{target_loc}"))?;
                                 Some(builder.ins().stack_addr(ptr_type, slot, 0))
+                            }
+                            5 => {
+                                // MEM_LOAD: load target_ty from *(lhs + aux_u64)
+                                let base_ptr = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
+                                    .ok_or_else(|| "MEM_LOAD base address cannot be Unit".to_string())?;
+                                let load_ty = map_type(st.rvalue.target_ty, ptr_type)?
+                                    .ok_or_else(|| "MEM_LOAD target_ty cannot be Unit".to_string())?;
+                                let off = i32::try_from(st.rvalue.aux_u64)
+                                    .map_err(|_| "MEM_LOAD offset overflow".to_string())?;
+                                Some(builder.ins().load(load_ty, MemFlagsData::trusted(), base_ptr, off))
+                            }
+                            6 => {
+                                // INDEX_ADDR: bounds-checked base + idx * aux_u64 (stride), len = aux_u64_2
+                                let base_ptr = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
+                                    .ok_or_else(|| "INDEX_ADDR base address cannot be Unit".to_string())?;
+                                let mut idx_val = lower_operand(&st.rvalue.rhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
+                                    .ok_or_else(|| "INDEX_ADDR index cannot be Unit".to_string())?;
+                                let idx_ty = builder.func.dfg.value_type(idx_val);
+                                if idx_ty != ptr_type {
+                                    if idx_ty.bits() < ptr_type.bits() {
+                                        idx_val = if is_unsigned(st.rvalue.rhs.ty) {
+                                            builder.ins().uextend(ptr_type, idx_val)
+                                        } else {
+                                            builder.ins().sextend(ptr_type, idx_val)
+                                        };
+                                    } else {
+                                        idx_val = builder.ins().ireduce(ptr_type, idx_val);
+                                    }
+                                }
+                                let arr_len = st.rvalue.aux_u64_2 as i64;
+                                let oob = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, idx_val, arr_len);
+                                builder.ins().trapnz(oob, TrapCode::HEAP_OUT_OF_BOUNDS);
+                                let stride_val = builder.ins().iconst(ptr_type, st.rvalue.aux_u64 as i64);
+                                let byte_off = builder.ins().imul(idx_val, stride_val);
+                                Some(builder.ins().iadd(base_ptr, byte_off))
+                            }
+                            7 => {
+                                // ADDR_OFFSET: lhs + aux_u64
+                                let base_ptr = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
+                                    .ok_or_else(|| "ADDR_OFFSET base address cannot be Unit".to_string())?;
+                                if st.rvalue.aux_u64 == 0 {
+                                    Some(base_ptr)
+                                } else {
+                                    Some(builder.ins().iadd_imm(base_ptr, st.rvalue.aux_u64 as i64))
+                                }
                             }
                             other => return Err(format!("unsupported rvalue kind {other}")),
                         };
@@ -789,7 +872,7 @@ pub extern "C" fn vss_cl_compile_function(
                             return Err(format!("DEREF_STORE local _{ptr_idx} is not a pointer type"));
                         }
                         let addr = load_local(ptr_idx, &mut builder, &vars, &slots, ptr_type)?;
-                        if let Some(val) = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, ptr_type)? {
+                        if let Some(val) = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)? {
                             builder.ins().store(MemFlagsData::trusted(), val, addr, 0);
                         }
                     }
@@ -798,7 +881,7 @@ pub extern "C" fn vss_cl_compile_function(
                         if st.rvalue.lhs.ty != 12 {
                             return Err("DEREF_LOAD operand is not a pointer type".to_string());
                         }
-                        let ptr_val = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, ptr_type)?
+                        let ptr_val = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
                             .ok_or_else(|| "deref load address cannot be Unit".to_string())?;
                         let dst = st.dest_local as usize;
                         if dst >= locals.len() {
@@ -809,6 +892,87 @@ pub extern "C" fn vss_cl_compile_function(
                                 .ok_or_else(|| "deref load dest cannot be Unit".to_string())?;
                             let loaded = builder.ins().load(load_ty, MemFlagsData::trusted(), ptr_val, 0);
                             store_local(dst, loaded, &mut builder, &vars, &slots, &expected_tys, ptr_type)?;
+                        }
+                    }
+                    4 => {
+                        // MEM_STORE: *(addr_in_dest_or_slot + aux_u64) = rvalue.lhs
+                        let dst = st.dest_local as usize;
+                        if dst >= locals.len() {
+                            return Err(format!("MEM_STORE out-of-bounds dest_local _{dst}"));
+                        }
+                        let dst_addr = if st.rvalue.target_ty != 0 {
+                            let (slot, _) = slots
+                                .get(dst)
+                                .and_then(|s| *s)
+                                .ok_or_else(|| format!("MEM_STORE missing stack slot for _{dst}"))?;
+                            builder.ins().stack_addr(ptr_type, slot, 0)
+                        } else {
+                            load_local(dst, &mut builder, &vars, &slots, ptr_type)?
+                        };
+                        if let Some(val) = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)? {
+                            let off = i32::try_from(st.rvalue.aux_u64)
+                                .map_err(|_| "MEM_STORE offset overflow".to_string())?;
+                            builder.ins().store(MemFlagsData::trusted(), val, dst_addr, off);
+                        }
+                    }
+                    5 => {
+                        // MEM_COPY: copy aux_u64 bytes from rvalue.lhs (ptr) to dst (stack slot if target_ty!=0 else ptr local) + aux_u64_2
+                        let dst = st.dest_local as usize;
+                        if dst >= locals.len() {
+                            return Err(format!("MEM_COPY out-of-bounds dest_local _{dst}"));
+                        }
+                        let src_ptr = lower_operand(&st.rvalue.lhs, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
+                            .ok_or_else(|| "MEM_COPY src cannot be Unit".to_string())?;
+                        let dst_ptr = if st.rvalue.target_ty != 0 {
+                            let (slot, _) = slots
+                                .get(dst)
+                                .and_then(|s| *s)
+                                .ok_or_else(|| format!("MEM_COPY missing stack slot for _{dst}"))?;
+                            builder.ins().stack_addr(ptr_type, slot, 0)
+                        } else {
+                            load_local(dst, &mut builder, &vars, &slots, ptr_type)?
+                        };
+                        let dst_off = st.rvalue.aux_u64_2 as i32;
+                        let total = st.rvalue.aux_u64 as usize;
+                        let mut off = 0usize;
+                        while off + 8 <= total {
+                            let w = builder.ins().load(types::I64, MemFlagsData::trusted(), src_ptr, off as i32);
+                            builder.ins().store(MemFlagsData::trusted(), w, dst_ptr, dst_off + (off as i32));
+                            off += 8;
+                        }
+                        while off < total {
+                            let b = builder.ins().load(types::I8, MemFlagsData::trusted(), src_ptr, off as i32);
+                            builder.ins().store(MemFlagsData::trusted(), b, dst_ptr, dst_off + (off as i32));
+                            off += 1;
+                        }
+                    }
+                    6 => {
+                        // MEM_ZERO: zero aux_u64 bytes at dst (stack slot if target_ty!=0 else ptr local) + aux_u64_2
+                        let dst = st.dest_local as usize;
+                        if dst >= locals.len() {
+                            return Err(format!("MEM_ZERO out-of-bounds dest_local _{dst}"));
+                        }
+                        let dst_ptr = if st.rvalue.target_ty != 0 {
+                            let (slot, _) = slots
+                                .get(dst)
+                                .and_then(|s| *s)
+                                .ok_or_else(|| format!("MEM_ZERO missing stack slot for _{dst}"))?;
+                            builder.ins().stack_addr(ptr_type, slot, 0)
+                        } else {
+                            load_local(dst, &mut builder, &vars, &slots, ptr_type)?
+                        };
+                        let dst_off = st.rvalue.aux_u64_2 as i32;
+                        let total = st.rvalue.aux_u64 as usize;
+                        let z64 = builder.ins().iconst(types::I64, 0);
+                        let z8 = builder.ins().iconst(types::I8, 0);
+                        let mut off = 0usize;
+                        while off + 8 <= total {
+                            builder.ins().store(MemFlagsData::trusted(), z64, dst_ptr, dst_off + (off as i32));
+                            off += 8;
+                        }
+                        while off < total {
+                            builder.ins().store(MemFlagsData::trusted(), z8, dst_ptr, dst_off + (off as i32));
+                            off += 1;
                         }
                     }
                     other => return Err(format!("unsupported statement kind {other}")),
@@ -827,7 +991,7 @@ pub extern "C" fn vss_cl_compile_function(
                 }
                 1 => {
                     // SWITCH_BOOL
-                    let cond = lower_operand(&term.cond_or_ret, &mut builder, &vars, &slots, ptr_type)?
+                    let cond = lower_operand(&term.cond_or_ret, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)?
                         .ok_or_else(|| "switch_bool condition cannot be Unit".to_string())?;
                     let tbb = cl_blocks
                         .get(term.target_bb as usize)
@@ -850,7 +1014,7 @@ pub extern "C" fn vss_cl_compile_function(
                     let args_slice = unsafe { slice_from_raw(term.args, term.arg_count, "call args") }?;
                     let mut arg_vals = Vec::with_capacity(args_slice.len());
                     for a in args_slice {
-                        if let Some(av) = lower_operand(a, &mut builder, &vars, &slots, ptr_type)? {
+                        if let Some(av) = lower_operand(a, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)? {
                             arg_vals.push(av);
                         }
                     }
@@ -891,7 +1055,7 @@ pub extern "C" fn vss_cl_compile_function(
                 3 => {
                     // RETURN
                     if term.has_dest != 0 {
-                        if let Some(rv) = lower_operand(&term.cond_or_ret, &mut builder, &vars, &slots, ptr_type)? {
+                        if let Some(rv) = lower_operand(&term.cond_or_ret, &mut builder, &vars, &slots, &ctx.globals, module, ptr_type)? {
                             let got_ty = builder.func.dfg.value_type(rv);
                             let Some(exp_ty) = expected_ret else {
                                 return Err(format!("Unit function '{name}' cannot return a value"));
@@ -1034,6 +1198,8 @@ mod tests {
             size: 8,
             align: 3,
             is_mut: 0,
+            init_data: ptr::null(),
+            init_len: 0,
         };
         assert_eq!(vss_cl_declare_global(ctx, &gdecl, &mut err), 0);
         assert!(!err.is_null());

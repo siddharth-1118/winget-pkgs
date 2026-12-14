@@ -570,9 +570,15 @@ bool vss_sys_type_is_copy(const VSS_SysType *t) {
         case VSS_SYS_TYPE_TEXT:
         case VSS_SYS_TYPE_SLICE:
         case VSS_SYS_TYPE_SHAPE:
-        case VSS_SYS_TYPE_CHOICES:
         case VSS_SYS_TYPE_GENERIC_PARAM:
             return false;
+        case VSS_SYS_TYPE_CHOICES:
+            for (size_t i = 0; i < t->as.choices.variant_count; i++) {
+                for (size_t j = 0; j < t->as.choices.variants[i].payload_count; j++) {
+                    if (!vss_sys_type_is_copy(t->as.choices.variants[i].payload_types[j])) return false;
+                }
+            }
+            return true;
         case VSS_SYS_TYPE_ARRAY:
             return vss_sys_type_is_copy(t->as.array.elem);
         case VSS_SYS_TYPE_TUPLE:

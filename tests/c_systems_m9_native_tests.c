@@ -221,12 +221,13 @@ static void test_unsupported_and_safety_rejection(void) {
         vss_type_diag_free(&diags);
     }
 
-    /* 2. Unsupported aggregate MIR instruction emits explicit E0702 + cleanup */
+    /* 2. Unsupported Slice[i64] type emits explicit E0701 + cleanup */
     {
         const char *agg_src =
             "profile systems\n"
-            "make arr: [i64; 3] = [1, 2, 3]\n"
-            "say arr item 0\n";
+            "task take_slice(s: Slice[i64]) -> i64\n"
+            "    send 0\n"
+            "finish\n";
         VSS_TypeDiagList diags;
         vss_type_diag_init(&diags, agg_src);
         assert(!compile_vss_to_obj(agg_src, "m9_should_not_exist2.obj", true, &diags));
@@ -235,15 +236,17 @@ static void test_unsupported_and_safety_rejection(void) {
         vss_type_diag_free(&diags);
     }
 
-    /* 3. Unsupported Text constant emits explicit diagnostic */
+    /* 3. Unsupported Result[i64, Text] emits explicit diagnostic */
     {
         const char *txt_src =
             "profile systems\n"
-            "say \"hello\"\n";
+            "task take_res(r: Result[i64, Text]) -> i64\n"
+            "    send 0\n"
+            "finish\n";
         VSS_TypeDiagList diags;
         vss_type_diag_init(&diags, txt_src);
         assert(!compile_vss_to_obj(txt_src, "m9_should_not_exist3.obj", true, &diags));
-        assert(vss_type_diag_has_code(&diags, "E0702"));
+        assert(vss_type_diag_has_code(&diags, "E0701"));
         vss_type_diag_free(&diags);
     }
 
